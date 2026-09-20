@@ -63,6 +63,7 @@ include("Estimation/state_vector.jl")
 include("Estimation/jacobian_fd.jl")
 include("Estimation/vmr_jacobian.jl")
 include("Estimation/sa_builder.jl")
+include("Estimation/climatology.jl")   # reuses sa_builder's correlation kernels
 include("Estimation/covariance.jl")
 include("Estimation/optimal_estimation.jl")
 include("Estimation/robust_estimation.jl")

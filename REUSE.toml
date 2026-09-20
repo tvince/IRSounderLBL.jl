@@ -54,3 +54,15 @@ path = "data/afgl_*_50lev.csv"
 precedence = "override"
 SPDX-FileCopyrightText = "Anderson et al., AFGL-TR-86-0110 (1986)"
 SPDX-License-Identifier = "LicenseRef-AFGL-Public"
+
+# ── ERA5-derived climatology prior tables — Copernicus licence ────────────────
+# Derived statistics (regime means, standard deviations and joint correlations)
+# computed from ARCO-ERA5 by scripts/provenance/build_era5_climatology.py. The
+# Copernicus licence permits redistribution and vests ownership of derived products
+# in their creator; the mandatory attribution and disclaimer travel in every file
+# header and in data/climatology/SOURCE.md.
+[[annotations]]
+path = "data/climatology/era5_clim_*.csv"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Tony Vincent; contains modified Copernicus Climate Change Service information 2026"
+SPDX-License-Identifier = "LicenseRef-Copernicus"
