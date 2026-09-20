@@ -442,3 +442,223 @@ function _conditional_extend(C_emp::AbstractMatrix{<:Real}, C_par::AbstractMatri
     end
     return C
 end
+
+# ── Prior assembly ───────────────────────────────────────────────────────────
+
+# Fields the ERA5 tables actually carry. Every other retrieved species (CO₂, CH₄)
+# and ε have no climatology and keep their parametric block untouched.
+const CLIM_FIELDS = (H2O, O3)
+
+# The same spec with every reduced block expanded back to a full profile. This is
+# exactly the `_full_layout` ordering, so `build_sa` on it lands on the full layout
+# directly — which is what lets the α = 1 identity hold by *reuse* rather than by
+# reimplementing the Matérn kernel and hoping the two copies stay in step.
+_mirror_full_spec(spec::StateVectorSpec) =
+    StateVectorSpec(spec.n_levels, [FullProfile(b.species) for b in spec.vmr_blocks];
+                    include_temperature = spec.include_temperature,
+                    include_tsfc        = spec.include_tsfc,
+                    include_emissivity  = spec.include_emissivity,
+                    log_vmr             = spec.log_vmr)
+
+"""
+    _clim_coverage(spec, L, p_tgt, regime) -> (ic, ir, covered)
+
+Split the full layout into the indices climatology covers (`ic`) and those it does
+not (`ir`). ERA5 stops at 1 hPa, so on a 50-level AFGL grid ~15 levels × 3 fields
+fall outside, as does every species with no table and ε.
+
+`ic` comes out ascending and block-ordered, which `_conditional_extend` relies on to
+line up with the empirical block.
+"""
+function _clim_coverage(spec::StateVectorSpec, L::_FullLayout,
+                        p_tgt::Vector{Float64}, r::ClimatologyRegime)
+    covered = p_tgt .>= minimum(r.pressure)          # above the ceiling ⇒ no climatology
+    ic = Int[]
+    spec.include_temperature && append!(ic, L.temp_range[covered])
+    for (sp, rng) in L.vmr_ranges
+        sp in CLIM_FIELDS && append!(ic, rng[covered])
+    end
+    L.tsfc_index > 0 && push!(ic, L.tsfc_index)      # T_skin is in the table
+    issorted(ic) || error("internal: climatology coverage indices are out of layout order")
+    return ic, setdiff(1:L.n, ic), covered
+end
+
+"""
+    _clim_empirical_corr(spec, L, regime, Wc, n_cov) -> Matrix
+
+`regime.corr` carried onto the covered part of the full layout as the congruence
+`W C Wᵀ`, which is PSD-preserving, then renormalized to a unit diagonal —
+interpolation shrinks the diagonal below one, and a correlation matrix must carry
+exactly one.
+"""
+function _clim_empirical_corr(spec::StateVectorSpec, L::_FullLayout, r::ClimatologyRegime,
+                              Wc::Matrix{Float64}, n_cov::Int)
+    nE = length(r.pressure)
+    blocks = UnitRange{Int}[]                        # regime columns, in layout order
+    spec.include_temperature && push!(blocks, 1:nE)
+    for (sp, _) in L.vmr_ranges
+        sp === H2O && push!(blocks, (nE + 1):(2nE))
+        sp === O3  && push!(blocks, (2nE + 1):(3nE))
+    end
+    ntot = length(blocks) * n_cov + (L.tsfc_index > 0 ? 1 : 0)
+    Wbig = zeros(Float64, ntot, 3nE + 1)
+    for (k, cols) in enumerate(blocks)
+        Wbig[((k - 1) * n_cov + 1):(k * n_cov), cols] .= Wc
+    end
+    L.tsfc_index > 0 && (Wbig[end, 3nE + 1] = 1.0)
+    Ce = Wbig * Matrix(r.corr) * Wbig'
+    Ce .= 0.5 .* (Ce .+ Ce')
+    d = sqrt.(max.(diag(Ce), eps()))
+    Ce ./= (d * d')
+    for i in axes(Ce, 1)
+        Ce[i, i] = 1.0
+    end
+    return Ce
+end
+
+"""
+    _clim_sigma_vector(spec, L, regime, Wc, covered, σ_source, σ_par) -> Vector
+
+σ elementwise on the full layout: climatology where ERA5 reaches, parametric above
+the ceiling and for every field with no table.
+
+α blends **correlation**; `σ_source` selects **variance**. Keeping them apart is what
+preserves the height-dependent σ_T — large in the boundary layer and at the
+tropopause, small in the mid-troposphere — that a scalar `σ_T` cannot express, while
+still allowing an exact parametric fallback.
+"""
+function _clim_sigma_vector(spec::StateVectorSpec, L::_FullLayout, r::ClimatologyRegime,
+                            Wc::Matrix{Float64}, covered::BitVector, σ_source::Symbol,
+                            σ_par::Vector{Float64})
+    σ = copy(σ_par)
+    σ_source === :parametric && return σ
+    spec.include_temperature && (σ[L.temp_range[covered]] .= Wc * r.sd_T)
+    for (sp, rng) in L.vmr_ranges
+        sp === H2O && (σ[rng[covered]] .= Wc * r.sd_lnH2O)
+        sp === O3  && (σ[rng[covered]] .= Wc * r.sd_lnO3)
+    end
+    L.tsfc_index > 0 && (σ[L.tsfc_index] = r.sd_Tskin)
+    all(>(0.0), σ) || error("non-positive σ in the climatology prior — check the table")
+    return σ
+end
+
+"""
+    climatology_prior(spec, base_prof, regime;   α=0.25, σ_source=:climatology, ...)
+    climatology_prior(spec, base_prof, lat_deg, month; ...)
+    climatology_prior(spec, base_prof, band, season; ...)
+
+`(xa, Sa)` for [`optimal_estimation`](@ref) from an ERA5 climatology regime.
+
+Assembly runs on the unreduced full layout and comes down through one congruence, so
+a single path covers every parameterization and every cross-block:
+
+1. `C_par` — the parametric correlation, from [`build_sa`](@ref) itself on a mirrored
+   full-profile spec with unit σ.
+2. `C_emp` — `regime.corr` regridded onto the covered levels by congruence.
+3. `C_ext` — [`_conditional_extend`](@ref) across the 1 hPa seam, rather than an
+   identity pad that would decorrelate levels a few tenths of a hPa apart.
+4. `C = (1−α)·C_ext + α·C_par`, then `Sa = M·Diagonal(σ)·C·Diagonal(σ)·Mᵀ`.
+
+Both operands in step 4 are correlation matrices, so `λ_min(C) ≥ α·λ_min(C_par) > 0`
+— positive-definiteness is a bound that holds by construction, not a hope. `α = 0` is
+rejected for that reason: `optimal_estimation` inverts `Sa` directly.
+
+# Relationship to `build_sa`
+At `α = 1` with `σ_source = :parametric` this reproduces `build_sa` exactly, and with
+`σ_source = :climatology` it reproduces `build_sa`'s per-level vector-σ path — on a
+**full-profile** spec. It deliberately does *not* agree on reduced blocks: `build_sa`
+gives them a bare diagonal `σ_col²`, an independent knob rather than the projection of
+its own profile prior, so the two differ at every α. Supplying a *correlated* reduced
+block is one of the reasons this prior exists.
+
+# Arguments
+- `α`          : correlation shrinkage toward the parametric kernel, in `(0, 1]`.
+                 Defaults to 0.25; each table also ships an advisory `alpha_lw`.
+- `σ_source`   : `:climatology` (height-dependent, the point of the exercise) or
+                 `:parametric`.
+- `ε_a`        : prior emissivity, purely parametric (no climatology). Default 0.98.
+- `σ_T`, `L_T`, `σ_vmr`, `L_vmr`, `σ_tsfc`, `σ_emis`, `kernel` — as [`build_sa`](@ref),
+  used for the parametric σ and for `C_par`. There is no `σ_col`: reduced blocks are
+  projected from the profile prior rather than given a variance of their own.
+
+!!! note "Marine and lowland bias"
+    The tables exclude profiles with surface pressure below 1000 hPa, so ERA5's
+    below-ground extrapolation never enters the statistics. The prior is therefore
+    biased toward marine and lowland scenes — reasonable for IASI, a real limitation
+    over high terrain. See `data/climatology/SOURCE.md`.
+"""
+function climatology_prior(spec::StateVectorSpec, base_prof::AtmosphericProfile,
+                           r::ClimatologyRegime;
+                           α::Real = 0.25, σ_source::Symbol = :climatology,
+                           σ_T = 2.0, L_T::Real = 1.0, σ_vmr = 0.5, L_vmr = 1.0,
+                           σ_tsfc::Real = 2.0, σ_emis::Real = 0.02,
+                           kernel::Symbol = :matern52, ε_a::Real = 0.98)
+    0 < α <= 1 || error("""
+        α must be in (0, 1]; got $α. optimal_estimation inverts Sₐ directly
+        (optimal_estimation.jl:175), so α = 0 cannot be allowed to produce a prior
+        whose positive-definiteness rests on the empirical block alone.""")
+    σ_source in (:climatology, :parametric) ||
+        error("σ_source must be :climatology or :parametric; got :$σ_source")
+    length(base_prof.pressure) == spec.n_levels ||
+        error("base_prof has $(length(base_prof.pressure)) levels, spec expects $(spec.n_levels)")
+
+    p_tgt = collect(Float64, base_prof.pressure)
+    L     = _full_layout(spec)
+    sfull = _mirror_full_spec(spec)
+    sa_kw = (; L_T = L_T, L_vmr = L_vmr, kernel = kernel)
+
+    # Unit σ ⇒ build_sa returns pure correlation; the same call with the real σ gives
+    # the parametric σ vector. Reusing build_sa for both is what makes the α = 1
+    # identity exact rather than merely close.
+    C_par = Matrix(build_sa(sfull, base_prof; σ_T = 1.0, σ_vmr = 1.0,
+                            σ_tsfc = 1.0, σ_emis = 1.0, sa_kw...))
+    σ_par = sqrt.(diag(Matrix(build_sa(sfull, base_prof; σ_T = σ_T, σ_vmr = σ_vmr,
+                                       σ_tsfc = σ_tsfc, σ_emis = σ_emis, sa_kw...))))
+
+    ic, ir, covered = _clim_coverage(spec, L, p_tgt, r)
+    Wc = _interp_weights(r.pressure, p_tgt[covered])
+    C  = (1 - α) .* _conditional_extend(
+             _clim_empirical_corr(spec, L, r, Wc, count(covered)), C_par, ic, ir) .+
+         α .* C_par
+    σ  = _clim_sigma_vector(spec, L, r, Wc, covered, σ_source, σ_par)
+
+    M  = _reduction_operator(spec, L)
+    Sa = Symmetric(M * (Diagonal(σ) * C * Diagonal(σ)) * M')
+
+    # xa. Note the asymmetry: a full VMR block carries ABSOLUTE log-VMR, while a
+    # reduced block carries an ANOMALY about base_prof (θ = 0 ⇒ the reference,
+    # state_vector.jl:363). So M cannot be applied to one absolute vector — a reduced
+    # block must have its reference removed before projection, or its prior lands
+    # around log(VMR) ≈ −18 instead of 0.
+    xa = zeros(Float64, spec.n)
+    if spec.include_temperature
+        T = collect(Float64, base_prof.temperature)
+        T[covered] .= Wc * r.mean_T
+        xa[spec.temp_range] .= T
+    end
+    for b in spec.vmr_blocks
+        haskey(base_prof.vmr, b.species) ||
+            error("base_prof is missing retrieved species $(SPECIES_NAME[b.species])")
+        lnref = log.(max.(collect(Float64, base_prof.vmr[b.species]), _VMR_FLOOR))
+        lnv   = copy(lnref)
+        b.species === H2O && (lnv[covered] .= Wc * r.mean_lnH2O)
+        b.species === O3  && (lnv[covered] .= Wc * r.mean_lnO3)
+        if b.basis === nothing
+            xa[b.range] .= spec.log_vmr ? lnv : exp.(lnv)
+        else
+            B = b.basis
+            xa[b.range] .= ((B' * B) \ B') * (lnv .- lnref)
+        end
+    end
+    spec.include_tsfc       && (xa[spec.tsfc_index] = r.mean_Tskin)
+    spec.include_emissivity && (xa[spec.emis_index] = Float64(ε_a))
+    return xa, Sa
+end
+
+climatology_prior(spec::StateVectorSpec, base_prof::AtmosphericProfile,
+                  lat_deg::Real, month::Integer; kwargs...) =
+    climatology_prior(spec, base_prof, climatology_regime(lat_deg, month); kwargs...)
+
+climatology_prior(spec::StateVectorSpec, base_prof::AtmosphericProfile,
+                  band::Integer, season::Symbol; kwargs...) =
+    climatology_prior(spec, base_prof, climatology_regime(band, season); kwargs...)

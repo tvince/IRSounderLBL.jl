@@ -2069,6 +2069,133 @@ using Aqua
         @test IRSounderLBL._conditional_extend(Cs, Cs, collect(1:nlev), Int[]) ≈ Cs
     end
 
+    # ── ERA5 climatology prior: xa / Sa assembly ──────────────────────────
+    #
+    # Driven by a synthetic ClimatologyRegime rather than a shipped table, so the
+    # whole gate runs without the ERA5 pull. The headline checks are the two α = 1
+    # identities against build_sa, which hold by REUSE — C_par comes from build_sa
+    # itself on a mirrored full-profile spec with unit σ — not by reimplementing
+    # the Matérn kernel and hoping the copies stay in step.
+    @testset "ERA5 climatology — prior assembly" begin
+
+        function mkregime(p; o3_mean = nothing, ref = nothing)
+            n = length(p); x = log.(p)
+            K = [exp(-abs(x[i] - x[j]) / 8.0) for i in 1:n, j in 1:n]
+            F3 = [1.0 0.55 -0.25; 0.55 1.0 -0.15; -0.25 -0.15 1.0]
+            Mk = kron(F3, K); c = 0.9 .* Mk[:, 1]; C = [Mk c; c' 1.0]
+            IRSounderLBL.ClimatologyRegime(4, (0.0, 30.0), :jja, collect(Float64, p),
+                288.0 .- 60.0 .* (0:(n - 1)) ./ (n - 1), 1.5 .+ 0.5 .* (1:n),
+                log.(1e-2 .* exp.(-0.9 .* (0:(n - 1)))), 0.4 .+ 0.02 .* (1:n),
+                isnothing(o3_mean) ? log.(1e-7 .* exp.(0.8 .* (0:(n - 1)))) : o3_mean,
+                0.25 .+ 0.01 .* (1:n),
+                1e-2 .* exp.(-0.9 .* (0:(n - 1))), 1e-7 .* exp.(0.8 .* (0:(n - 1))),
+                290.5, 2.75, Symmetric(C), 12345, 617, 0.25, "1991..2020", "era5", "2026-09-13")
+        end
+
+        nlev = 8
+        p = collect(range(1000.0, 5.0; length = nlev))      # wholly inside the climatology
+        T = 288.0 .+ (220.0 - 288.0) .* (1000.0 .- p) ./ 995.0
+        z = (1000.0 .- p) ./ 66.0
+        prof = AtmosphericProfile(p, T, z, Dict(H2O => fill(1e-3, nlev), O3 => fill(1e-6, nlev)))
+        spec = StateVectorSpec(nlev, [H2O, O3]; include_temperature = true,
+                               include_tsfc = true, include_emissivity = true)
+        r = mkregime(p)
+
+        # Identity 1 — α=1 with parametric σ IS build_sa. Same code path, so this is
+        # bit-identical rather than merely close.
+        _, Sa1 = IRSounderLBL.climatology_prior(spec, prof, r; α = 1.0, σ_source = :parametric,
+                                                σ_T = 2.0, σ_vmr = 0.5, σ_tsfc = 3.0, σ_emis = 0.02)
+        @test Matrix(Sa1) ≈ Matrix(build_sa(spec, prof; σ_T = 2.0, σ_vmr = 0.5,
+                                            σ_tsfc = 3.0, σ_emis = 0.02)) rtol = 1e-12
+
+        # Identity 2 — α=1 with climatology σ IS build_sa's per-level vector-σ path.
+        xa2, Sa2 = IRSounderLBL.climatology_prior(spec, prof, r; α = 1.0,
+                                                  σ_source = :climatology, σ_emis = 0.02)
+        @test Matrix(Sa2) ≈ Matrix(build_sa(spec, prof; σ_T = r.sd_T,
+                                            σ_vmr = Dict(H2O => r.sd_lnH2O, O3 => r.sd_lnO3),
+                                            σ_tsfc = r.sd_Tskin, σ_emis = 0.02)) rtol = 1e-12
+
+        # Height-dependent σ is the practical win: climatology σ_T varies with level
+        # where build_sa's scalar cannot.
+        @test !all(≈(first(sqrt.(diag(Matrix(Sa2))[spec.temp_range]))),
+                   sqrt.(diag(Matrix(Sa2))[spec.temp_range]))
+
+        # Positive-definiteness by construction: λ_min(C) ≥ α·λ_min(C_par). Unit σ
+        # makes Sa the correlation itself, so the bound is directly checkable.
+        unit = (σ_T = 1.0, σ_vmr = 1.0, σ_tsfc = 1.0, σ_emis = 1.0, σ_source = :parametric)
+        _, Cc = IRSounderLBL.climatology_prior(spec, prof, r; α = 0.25, unit...)
+        _, Cp = IRSounderLBL.climatology_prior(spec, prof, r; α = 1.0, unit...)
+        @test isposdef(Cc) && isposdef(Symmetric(Matrix(inv(Cc))))
+        @test eigmin(Cc) >= 0.25 * eigmin(Cp) - 1e-12
+        @test all(i -> isapprox(Cc[i, i], 1.0), 1:spec.n)
+
+        # The T–H₂O cross-block, which build_sa hard-zeros. This is the scientific point.
+        _, Sx = IRSounderLBL.climatology_prior(spec, prof, r; α = 0.25)
+        iT, iQ = spec.temp_range[1], spec.vmr_ranges[1].second[1]
+        @test abs(Sx[iT, iQ]) > 0
+        @test build_sa(spec, prof)[iT, iQ] == 0.0
+        @test isposdef(Sx) && isposdef(Symmetric(Matrix(inv(Sx))))
+
+        # xa: climatology mean where covered, log-VMR for the state, ε parametric.
+        @test xa2[spec.temp_range] ≈ r.mean_T
+        @test xa2[spec.vmr_ranges[1].second] ≈ r.mean_lnH2O
+        @test xa2[spec.tsfc_index] ≈ r.mean_Tskin
+        @test xa2[spec.emis_index] ≈ 0.98
+
+        @test_throws ErrorException IRSounderLBL.climatology_prior(spec, prof, r; α = 0.0)
+        @test_throws ErrorException IRSounderLBL.climatology_prior(spec, prof, r; α = 1.5)
+        @test_throws ErrorException IRSounderLBL.climatology_prior(spec, prof, r; σ_source = :bogus)
+
+        # ── Reduced blocks ────────────────────────────────────────────────
+        # A reduced θ is an ANOMALY about base_prof, not absolute log-VMR, so a
+        # climatology that is a pure 1.37× scaling of the reference must project to
+        # exactly log(1.37). Getting this wrong puts the prior near log(1.37e-6) ≈ −13.5.
+        cs = 1.37
+        rC = mkregime(p; o3_mean = log.(cs .* prof.vmr[O3]))
+        specC = StateVectorSpec(nlev, [H2O, ColumnScale(O3)]; include_temperature = true,
+                                include_tsfc = true, include_emissivity = false)
+        xaC, SaC = IRSounderLBL.climatology_prior(specC, prof, rC; α = 0.25)
+        iO = specC.vmr_ranges[2].second[1]
+        @test xaC[iO] ≈ log(cs)
+        @test abs(xaC[iO] - log(cs * 1e-6)) > 10           # the failure mode, far away
+
+        # It deliberately DIFFERS from build_sa here: build_sa gives a reduced block a
+        # bare diagonal σ_col², an independent knob rather than the projection of its
+        # own profile prior. A correlated reduced block is a reason this prior exists.
+        Sb = build_sa(specC, prof; σ_col = 0.2)
+        @test !isapprox(SaC[iO, iO], Sb[iO, iO])
+        @test abs(SaC[iO, specC.temp_range[1]]) > 0
+        @test Sb[iO, specC.temp_range[1]] == 0.0
+        @test isposdef(SaC) && isposdef(Symmetric(Matrix(inv(SaC))))
+
+        # ── Above the 1 hPa ceiling ───────────────────────────────────────
+        # Log-spaced, as a real retrieval grid is: the seam levels are then physically
+        # adjacent, which is the case _conditional_extend exists for. (A linear-in-p
+        # grid puts them scale heights apart and tests nothing.)
+        pm = exp.(range(log(1000.0), log(0.05); length = 12))
+        Tm = 288.0 .+ (220.0 - 288.0) .* (1000.0 .- pm) ./ 999.95
+        profm = AtmosphericProfile(pm, Tm, (1000.0 .- pm) ./ 66.0,
+                                   Dict(H2O => fill(1e-3, 12), O3 => fill(1e-6, 12)))
+        rm2 = mkregime(exp.(range(log(1000.0), log(1.0); length = 10)))
+        specm = StateVectorSpec(12, [H2O, O3]; include_temperature = true,
+                                include_tsfc = true, include_emissivity = true)
+        Lm = IRSounderLBL._full_layout(specm)
+        ic, ir, cov = IRSounderLBL._clim_coverage(specm, Lm, pm, rm2)
+        @test count(cov) == 8 && length(ir) == 3 * 4 + 1   # 4 levels × 3 fields, plus ε
+        @test issorted(ic)
+
+        xam, Sam = IRSounderLBL.climatology_prior(specm, profm, rm2; α = 0.25, σ_T = 2.0)
+        unc = Lm.temp_range[.!cov]
+        @test all(isapprox.(sqrt.(diag(Matrix(Sam))[unc]), 2.0))   # parametric σ above the ceiling
+        @test xam[specm.temp_range][.!cov] ≈ Tm[.!cov]             # base_prof, not a clamped ERA5 value
+        @test isposdef(Sam) && isposdef(Symmetric(Matrix(inv(Sam))))
+
+        # The seam stays correlated instead of being decorrelated by an identity pad.
+        k = findlast(cov)
+        _, Cm = IRSounderLBL.climatology_prior(specm, profm, rm2; α = 0.25, unit...)
+        @test Cm[Lm.temp_range[k], Lm.temp_range[k + 1]] > 0.5
+    end
+
     @testset "Optimal estimation — synthetic closed-loop retrieval" begin
         mk(ν0, S, E) = HITRANLine(Int8(2), Int8(1), ν0, S, 1.0,
                                   Float32(0.07), Float32(0.08), E,
