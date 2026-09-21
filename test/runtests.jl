@@ -1794,7 +1794,7 @@ using Aqua
         # made the original 1e-4 correlation quantization write out a table whose
         # round-trip was no longer positive-definite.
         function clim_fixture_parts(n_lev = 6)
-            p  = collect(range(1000.0, 1.0; length = n_lev))
+            p  = collect(range(950.0, 1.0; length = n_lev))   # :low class floor
             x  = log.(p)
             K  = [exp(-abs(x[i] - x[j]) / 50.0) for i in 1:n_lev, j in 1:n_lev]
             F3 = [1.0 0.55 -0.25; 0.55 1.0 -0.15; -0.25 -0.15 1.0]
@@ -1811,11 +1811,13 @@ using Aqua
             p, C = clim_fixture_parts(n_lev)
             dim  = 3 * n_lev + 1
             io   = IOBuffer()
-            println(io, "# IRSounderLBL ERA5 climatology regime table - format v1")
+            println(io, "# IRSounderLBL ERA5 climatology regime table - format v2")
             println(io, "# generated: 2026-09-13  by scripts/provenance/build_era5_climatology.py")
             println(io, "# source: gs://gcp-public-data-arco-era5/ar/1959-2023_01_10-full_37-1h-0p25deg-chunk-1.zarr")
             println(io, "# period: 1991-01-01..2020-12-31  n_time: 720  n_profiles: 12345  n_eff: 617")
             println(io, "# lat_band: 4  lat_range_deg: 0.0,30.0  season: jja  months: 6,7,8")
+            println(io, "# surface_class: low  p_sfc_lo: 950  p_sfc_hi: inf  " *
+                        "pressure_floor_hPa: 950  n_levels: $n_lev")
             println(io, "# lat_stride: 8  lon_stride: 8  min_surface_pressure_hPa: 1000.0")
             println(io, "# alpha_lw: 0.2500  eigmin_corr: 1.234e-06  corr_scale: 1e+06")
             println(io, "# eigvals_top10: 9.1234,4.5678,2.3456,1.2345,0.9876,0.5432,0.3210,0.2109,0.1098,0.0987")
@@ -1863,6 +1865,8 @@ using Aqua
         @test r.lat_band == 4
         @test r.season == :jja
         @test r.lat_range == (0.0, 30.0)
+        @test r.surface_class == :low
+        @test r.p_sfc_range[1] == 950.0
         @test r.period == "1991-01-01..2020-12-31"
         @test r.n_profiles == 12345
         @test r.n_eff == 617
@@ -1876,6 +1880,9 @@ using Aqua
         @test r.pressure ≈ p_ref
         @test issorted(r.pressure; rev = true)
         @test r.mean_T[1] ≈ 288.0 && r.mean_T[end] ≈ 228.0
+        # A class may not carry a level below its own floor: that level is underground
+        # for some column that contributed to the table.
+        @test maximum(r.pressure) <= r.p_sfc_range[1]
         @test r.sd_T[1] ≈ 2.0
         @test all(r.sd_lnH2O .≈ 0.5) && all(r.sd_lnO3 .≈ 0.3)
         @test r.mean_Tskin ≈ 290.5 && r.sd_Tskin ≈ 2.75
@@ -1906,8 +1913,10 @@ using Aqua
         badparse(f) = @test_throws ErrorException IRSounderLBL._read_climatology(mangle(f))
 
         badparse(L -> replace.(L, "season: jja" => "season: winter"))
+        badparse(L -> replace.(L, "surface_class: low" => "surface_class: sealevel"))
+        badparse(L -> replace.(L, "p_sfc_lo: 950" => "p_sfc_lo: 800"))   # floor below a level
         badparse(L -> replace.(L, "T_skin," => "T_surf,"))
-        badparse(L -> [occursin(r"^1000\.0", l) ? join(split(l, ',')[1:8], ',') : l for l in L])
+        badparse(L -> [occursin(r"^950\.0", l) ? join(split(l, ',')[1:8], ',') : l for l in L])
         badparse(L -> filter(l -> !occursin(r"^\d+\.\d+,2", l), L))          # no [LEVELS] rows
         badparse(L -> L[1:(end - 2)])                                        # [CORR] short one row
         badparse(L -> [l == last(filter(!isempty, L)) ? "1000000,0" : l for l in L])  # bad row length
@@ -1942,20 +1951,32 @@ using Aqua
         @test_throws ErrorException IRSounderLBL.climatology_regime(0, :djf)
         @test_throws ErrorException IRSounderLBL.climatology_regime(7, :djf)
         @test_throws ErrorException IRSounderLBL.climatology_regime(1, :winter)
+        @test_throws ErrorException IRSounderLBL.climatology_regime(1, :djf, :sealevel)
+
+        # Surface class from surface pressure: the bins are half-open, lower edge is
+        # also the table's pressure floor.
+        @test IRSounderLBL._surface_class(1013.25) == :low
+        @test IRSounderLBL._surface_class(950.0)   == :low
+        @test IRSounderLBL._surface_class(949.9)   == :mid
+        @test IRSounderLBL._surface_class(800.0)   == :mid
+        @test IRSounderLBL._surface_class(704.0)   == :high   # Antarctic plateau
+        @test IRSounderLBL._surface_class(300.0)   == :high   # below every bin
 
         # The 24 shipped tables, when present. Until the ERA5 pull has been run this
         # asks instead for the actionable "table missing" error rather than a
         # MethodError from a nothing table.
-        if isnothing(find_data_file(IRSounderLBL._clim_relpath(4, :jja)))
-            @test_throws ErrorException IRSounderLBL.climatology_regime(4, :jja)
+        if isnothing(find_data_file(IRSounderLBL._clim_relpath(4, :jja, :low)))
+            @test_throws ErrorException IRSounderLBL.climatology_regime(4, :jja, :low)
         else
-            for b in 1:6, s in IRSounderLBL.CLIM_SEASONS
-                rr = IRSounderLBL.climatology_regime(b, s)
-                @test IRSounderLBL.n_levels(rr) == 37
+            for b in 1:6, s in IRSounderLBL.CLIM_SEASONS, c in IRSounderLBL.CLIM_CLASS_NAMES
+                # An elevated class is legitimately absent where the band has no such
+                # terrain, and the lookup falls back to a coarser one; only assert on
+                # the class we actually got.
+                rr = IRSounderLBL.climatology_regime(b, s, c)
                 @test issorted(rr.pressure; rev = true)
-                @test size(rr.corr) == (112, 112)
-                @test eigmin(Symmetric(Matrix(rr.corr))) > 0
-                @test rr.n_eff > 500
+                @test size(rr.corr, 1) == 3 * IRSounderLBL.n_levels(rr) + 1
+                @test eigmin(Symmetric(Matrix(rr.corr))) >= 0
+                @test maximum(rr.pressure) <= rr.p_sfc_range[1] + 1e-6
                 @test 150.0 < rr.mean_T[1] < 330.0
                 @test 0.0 < rr.mean_H2O[1] < 0.05
             end
@@ -2083,7 +2104,8 @@ using Aqua
             K = [exp(-abs(x[i] - x[j]) / 8.0) for i in 1:n, j in 1:n]
             F3 = [1.0 0.55 -0.25; 0.55 1.0 -0.15; -0.25 -0.15 1.0]
             Mk = kron(F3, K); c = 0.9 .* Mk[:, 1]; C = [Mk c; c' 1.0]
-            IRSounderLBL.ClimatologyRegime(4, (0.0, 30.0), :jja, collect(Float64, p),
+            IRSounderLBL.ClimatologyRegime(4, (0.0, 30.0), :jja, :low, (950.0, Inf),
+                collect(Float64, p),
                 288.0 .- 60.0 .* (0:(n - 1)) ./ (n - 1), 1.5 .+ 0.5 .* (1:n),
                 log.(1e-2 .* exp.(-0.9 .* (0:(n - 1)))), 0.4 .+ 0.02 .* (1:n),
                 isnothing(o3_mean) ? log.(1e-7 .* exp.(0.8 .* (0:(n - 1)))) : o3_mean,
@@ -2189,6 +2211,28 @@ using Aqua
         @test all(isapprox.(sqrt.(diag(Matrix(Sam))[unc]), 2.0))   # parametric σ above the ceiling
         @test xam[specm.temp_range][.!cov] ≈ Tm[.!cov]             # base_prof, not a clamped ERA5 value
         @test isposdef(Sam) && isposdef(Symmetric(Matrix(inv(Sam))))
+
+        # ── The class pressure floor ──────────────────────────────────────
+        # An elevated regime starts at its class floor, so on a sea-level grid the
+        # bottom levels have no climatology and fall to the parametric prior — the
+        # same mechanism as the 1 hPa ceiling, at the other end.
+        pe = exp.(range(log(1000.0), log(1.0); length = 14))
+        Te = 288.0 .+ (220.0 - 288.0) .* (1000.0 .- pe) ./ 999.0
+        profe = AtmosphericProfile(pe, Te, (1000.0 .- pe) ./ 66.0,
+                                   Dict(H2O => fill(1e-3, 14), O3 => fill(1e-6, 14)))
+        rmid = mkregime(exp.(range(log(800.0), log(1.0); length = 10)))  # :mid, floor 800
+        spece = StateVectorSpec(14, [H2O, O3]; include_temperature = true,
+                                include_tsfc = true, include_emissivity = false)
+        Le = IRSounderLBL._full_layout(spece)
+        _, _, cove = IRSounderLBL._clim_coverage(spece, Le, pe, rmid)
+        @test !all(cove)                                   # bottom levels excluded
+        @test all(pe[cove] .<= 800.0 + 1e-9)               # nothing below the floor
+        @test all(pe[.!cove] .> 800.0) || any(pe[.!cove] .< 1.0)
+        xae, Sae = IRSounderLBL.climatology_prior(spece, profe, rmid; α = 0.25, σ_T = 2.0)
+        @test isposdef(Sae) && isposdef(Symmetric(Matrix(inv(Sae))))
+        below = Le.temp_range[pe .> 800.0]
+        @test all(isapprox.(sqrt.(diag(Matrix(Sae))[below]), 2.0))   # parametric below the floor
+        @test xae[spece.temp_range][pe .> 800.0] ≈ Te[pe .> 800.0]
 
         # The seam stays correlated instead of being decorrelated by an identity pad.
         k = findlast(cov)

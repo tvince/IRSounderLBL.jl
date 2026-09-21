@@ -9,12 +9,12 @@ correlation in log-pressure with a scalar σ per field and **no cross-field cova
 These tables supply what that construction cannot: temperature variance that varies with
 height, and the T–H₂O correlation.
 
-24 files, `era5_clim_b<1..6>_<djf|mam|jja|son>.csv`, ~32 kB each (~0.8 MB total). They
-**ship with the package** — no download, no account, no API key.
+Up to 72 files, `era5_clim_b<1..6>_<djf|mam|jja|son>_<low|mid|high>.csv`, 19–45 kB each
+(~2.3 MB total). They **ship with the package** — no download, no account, no API key.
 
 ## Files
 
-One per regime: 6 latitude bands × 4 calendar seasons.
+One per regime: 6 latitude bands × 4 calendar seasons × 3 surface classes.
 
 | Band | Latitude range | | Season | Months |
 |------|----------------|-|--------|--------|
@@ -24,6 +24,37 @@ One per regime: 6 latitude bands × 4 calendar seasons.
 | 4 | 0° – 30°N | | `son` | 9, 10, 11 |
 | 5 | 30°N – 60°N | | | |
 | 6 | 60°N – 90°N | | | |
+
+### Surface classes
+
+Latitude alone mixes atmospheres that share nothing but a parallel. Band 1 is 43 %
+Southern Ocean at a median 999 hPa and 57 % Antarctic plateau at a median 704 hPa — two
+populations 300 hPa apart whose blended mean describes neither and whose variance is
+inflated by the gap between them. Greenland does the same to band 6, Tibet and the
+Cordillera to band 5.
+
+So a regime is `(band, season, surface class)`, where the class is a half-open
+surface-pressure bin and **its lower edge is also the table's pressure floor**:
+
+| Class | `p_sfc` bin | floor | levels | state dim |
+|-------|-------------|-------|--------|-----------|
+| `low`  | ≥ 950 hPa    | 950 | 35 | 106 |
+| `mid`  | 800 – 950 hPa | 800 | 29 |  88 |
+| `high` | 500 – 800 hPa | 500 | 22 |  67 |
+
+Because every column in a bin has `p_sfc` at or above the bin's lower edge, every level
+in the table is above ground for every column that contributed to it. No level is ever
+filled by ERA5's below-ground extrapolation, and — unlike a global surface-pressure cut —
+no weather is excluded to achieve that. Columns below 500 hPa (Himalayan and Andean
+summits) are dropped; nothing in the IASI workflow sounds them.
+
+An elevated class is **legitimately absent** where a band has no such terrain: band 2 is
+almost all ocean, so `b2_*_mid` and `b2_*_high` are not written. `climatology_regime`
+falls back to a coarser class, which is always safe — a coarser class has a *lower*
+floor, so its grid is a subset of the finer one's. A table is also withheld when its
+sample is under `3 ×` its own dimension; at `n/dim` near 1 the sample correlation is full
+rank on paper and numerically singular in fact (measured: λ_min between 4.8e-07 and
+−3.0e-15 below `n/dim` 1.5, against ≥ 1.1e-04 above it).
 
 Seasons are by **calendar month in both hemispheres**, never flipped. The latitude band
 already carries the hemisphere, so southern summer is `(band ≤ 3, :djf)`. Flipping would
@@ -36,7 +67,10 @@ Sectioned plain text, parsed by `_read_climatology`. A `#` header carries proven
 then `[LEVELS]` (one row per pressure level), `[SCALARS]` (T_skin), and `[CORR]` — the
 lower triangle of the joint correlation, row-major, as integers scaled by `corr_scale`.
 
-Block order within the correlation is `T(37), lnH₂O(37), lnO₃(37), T_skin(1)` = 112.
+Block order within the correlation is `T(n), lnH₂O(n), lnO₃(n), T_skin(1)`, where `n` is
+the class's level count — so the state dimension is 106, 88 or 67, not a fixed 112. The
+header carries `surface_class`, `p_sfc_lo`/`p_sfc_hi`, `pressure_floor_hPa` and
+`n_levels`; the loader checks that no level lies below the declared floor.
 
 `corr_scale` is **1e6, and that matters**. At 1e4 the rounding perturbs a 112×112
 correlation by roughly `√n·5e-5 ≈ 1e-3` in spectral norm; atmospheric profiles correlate
@@ -49,11 +83,22 @@ if the required correction exceeds what quantization can explain.
 
 ARCO-ERA5, the analysis-ready cloud-optimized copy of ERA5 on Google Cloud Public Data:
 
-    gs://gcp-public-data-arco-era5/ar/1959-2023_01_10-full_37-1h-0p25deg-chunk-1.zarr
+    gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3
 
-The **frozen dated** store, deliberately. The rolling `...chunk-1.zarr-v3` store
-preallocates its time axis out to 2051-01-01 and returns fill values past the real data,
-so index-based slicing of it silently yields garbage.
+**It must be this store.** Verified against the bucket on 2026-09-20:
+
+- `ar/1959-2023_01_10-full_37-1h-0p25deg-chunk-1.zarr` carries **neither ozone nor skin
+  temperature** — its 3-D variables are geopotential, potential vorticity, humidity,
+  temperature and the three wind components. It also declares its coordinate arrays in
+  consolidated `.zmetadata` while never writing the chunk data, so `level` and `time`
+  read back as fill value (all zeros) **with no error raised**, which selects zero
+  timesteps from an all-zero axis.
+- `ar/1959-2022-full_37-1h-0p25deg-chunk-1.zarr-v2` has working coordinates but is
+  missing the same two variables.
+- `-v3` is the only store carrying all five. Its time axis is preallocated
+  1900-01-01 … 2050-12-31 and does return fill values outside the real record (2050 is
+  non-finite), but that is harmless here because timesteps are selected **by year**, and
+  an all-fill read would be caught by the finiteness mask and the sample-count guard.
 
 Variables used: `temperature`, `specific_humidity`, `ozone_mass_mixing_ratio` (37 pressure
 levels), plus `skin_temperature` and `surface_pressure`.
@@ -65,6 +110,11 @@ the loader regrids as a congruence `W C W'`, which preserves positive-definitene
 ## Derivation
 
     python3 scripts/provenance/build_era5_climatology.py --years 1991 2020
+
+Run it with `--dry-run` first: it opens the store and reports the time selection without
+reading any data. Each timestep costs a full global field (~470 MB; the chunk shape is
+`[1, 37, 721, 1440]`), so the cost scales with the number of **timesteps**, not with how
+aggressively the sample is thinned in space.
 
 You do not need to run this — the outputs are committed. It needs a scientific Python
 stack (`pip install xarray zarr gcsfs dask numpy`), unlike the other provenance scripts.
@@ -99,10 +149,16 @@ model wants the arithmetic `mean_H2O`. This is the same trap `interp_vmr`
 
 - **ERA5 stops at 1 hPa.** About 30 % of a 50-level retrieval grid lies above it and has
   no climatology at all; the parametric prior carries the whole mesosphere there.
-- **Marine and lowland bias.** Columns with surface pressure below 1000 hPa are excluded
-  (`--min-surface-pressure`), because ERA5 extrapolates pressure levels below ground and
-  that is badly behaved for specific humidity. The prior is correspondingly less
-  appropriate over high terrain.
+- **Elevated regimes are coarser and thinner.** High terrain is a small fraction of the
+  globe, so `mid` and `high` tables rest on fewer profiles than `low` ones and stop
+  lower (800 and 500 hPa), leaving more of the column to the parametric prior. Within a
+  class, terrain on different continents is pooled: `b5_high` blends Tibet with the high
+  Rockies and Andes. Same latitude, season and elevation, different continent — check
+  the header's held-out `d²/n` before relying on one.
+- **No level below a class floor.** Even the `low` class starts at 950 hPa, so the 1000
+  and 975 hPa levels have no climatology and are filled by the parametric prior,
+  conditionally extended from 950 hPa where the correlation is ρ > 0.95. That is the
+  price of never using ERA5's below-ground extrapolation.
 - **1991–2020 excludes recent trend** — the mean is biased cold in the troposphere
   relative to the present. σ is barely affected.
 - **Effective sample size is conservative.** `n_eff` is the thinned column count, which

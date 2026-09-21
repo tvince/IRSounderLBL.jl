@@ -30,6 +30,29 @@ const CLIM_LAT_EDGES = (-90.0, -60.0, -30.0, 0.0, 30.0, 60.0, 90.0)
 const CLIM_N_BANDS = length(CLIM_LAT_EDGES) - 1
 const CLIM_SEASONS = (:djf, :mam, :jja, :son)
 
+# Surface-pressure classes. A regime is (band, season, surface class): latitude alone
+# mixes atmospheres sharing nothing but a parallel — band 1 is 43 % Southern Ocean at
+# ~999 hPa and 57 % Antarctic plateau at ~704 hPa, two populations 300 hPa apart whose
+# blended mean describes neither. Each class is a half-open surface-pressure bin whose
+# LOWER EDGE is also its pressure floor, so every level in a table is above ground for
+# every column that contributed to it.
+const CLIM_SURFACE_CLASSES = ((:low, 950.0, Inf), (:mid, 800.0, 950.0), (:high, 500.0, 800.0))
+const CLIM_CLASS_NAMES = (:low, :mid, :high)
+
+"""
+    _surface_class(p_sfc) -> Symbol
+
+The surface class whose pressure bin contains `p_sfc` (hPa). Below 500 hPa — Himalayan
+and Andean summits — there is no climatology and the caller gets `:high` with a warning
+from [`climatology_regime`](@ref) rather than a silent extrapolation.
+"""
+function _surface_class(p_sfc::Real)
+    for (name, lo, hi) in CLIM_SURFACE_CLASSES
+        lo <= p_sfc < hi && return name
+    end
+    return :high
+end
+
 # Seasons are by CALENDAR month and are never flipped by hemisphere: the latitude band
 # already carries the hemisphere, so (band 2, :djf) is southern summer and reads correctly.
 const CLIM_MONTH_SEASON = (:djf, :djf, :mam, :mam, :mam, :jja,
@@ -49,6 +72,10 @@ same lesson `interp_vmr` already records.
 
 # Fields
 - `lat_band`, `lat_range`, `season`  : which regime this is
+- `surface_class`, `p_sfc_range`      : `:low`/`:mid`/`:high` and its surface-pressure bin.
+  The bin's lower edge is the table's pressure floor, so `pressure[1]` is 950, 800 or
+  500 hPa rather than 1000 — levels below it are below ground for this class and are
+  left to the parametric prior.
 - `pressure`                          : ERA5 levels (hPa), descending (surface-first)
 - `mean_T`, `sd_T`                    : temperature (K)
 - `mean_lnH2O`, `sd_lnH2O`            : log VMR — use for `xa`
@@ -63,6 +90,8 @@ struct ClimatologyRegime
     lat_band::Int
     lat_range::Tuple{Float64, Float64}
     season::Symbol
+    surface_class::Symbol
+    p_sfc_range::Tuple{Float64, Float64}
     pressure::Vector{Float64}
     mean_T::Vector{Float64};     sd_T::Vector{Float64}
     mean_lnH2O::Vector{Float64}; sd_lnH2O::Vector{Float64}
@@ -83,7 +112,8 @@ n_levels(r::ClimatologyRegime) = length(r.pressure)
 
 Base.show(io::IO, r::ClimatologyRegime) = print(io,
     "ClimatologyRegime(band $(r.lat_band) [$(r.lat_range[1]),$(r.lat_range[2])]°, " *
-    "$(r.season), $(length(r.pressure)) levels $(r.pressure[1])–$(r.pressure[end]) hPa, " *
+    "$(r.season), $(r.surface_class), $(length(r.pressure)) levels " *
+    "$(r.pressure[1])–$(r.pressure[end]) hPa, " *
     "n_eff=$(r.n_eff), $(r.period))")
 
 # ── Regime identification ────────────────────────────────────────────────────
@@ -113,8 +143,8 @@ function _season_of_month(month::Integer)
     return CLIM_MONTH_SEASON[month]
 end
 
-_clim_relpath(band::Integer, season::Symbol) =
-    joinpath("climatology", "era5_clim_b$(band)_$(season).csv")
+_clim_relpath(band::Integer, season::Symbol, sclass::Symbol = :low) =
+    joinpath("climatology", "era5_clim_b$(band)_$(season)_$(sclass).csv")
 
 # ── Parsing ──────────────────────────────────────────────────────────────────
 
@@ -253,8 +283,20 @@ function _read_climatology(path::AbstractString)
     season = Symbol(_header_token(header, "season"))
     season in CLIM_SEASONS || error("$path: bad season '$season'")
 
+    sclass = Symbol(_header_token(header, "surface_class"))
+    sclass in CLIM_CLASS_NAMES || error("$path: bad surface_class '$sclass'")
+    p_lo = something(tryparse(Float64, _header_token(header, "p_sfc_lo")), NaN)
+    p_hi = something(tryparse(Float64, _header_token(header, "p_sfc_hi")), NaN)
+    isnan(p_lo) && error("$path: header is missing p_sfc_lo")
+    # The bin's lower edge is the pressure floor, so the table must not carry a level
+    # below it — that level would be underground for some contributing column.
+    maximum(levels) <= p_lo + 1e-6 || error("""
+        $path: lowest level $(maximum(levels)) hPa is below the class floor $p_lo hPa.
+        Every level must be above ground for every column in the bin.""")
+
     return ClimatologyRegime(
         band, (parse(Float64, rng[1]), parse(Float64, rng[2])), season,
+        sclass, (p_lo, p_hi),
         levels, cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8],
         mean_Tskin, sd_Tskin, Symmetric(C),
         something(tryparse(Int, _header_token(header, "n_profiles")), 0),
@@ -267,9 +309,9 @@ end
 
 # One lazy memo per regime: constructing these is cheap (file resolution is deferred to
 # first `get_table`), so only the regimes a run actually touches are ever parsed.
-const _CLIM_TABLES = Dict{Tuple{Int, Symbol}, DataTable}(
-    (b, s) => DataTable(_clim_relpath(b, s), _read_climatology)
-    for b in 1:CLIM_N_BANDS, s in CLIM_SEASONS)
+const _CLIM_TABLES = Dict{Tuple{Int, Symbol, Symbol}, DataTable}(
+    (b, s, c) => DataTable(_clim_relpath(b, s, c), _read_climatology)
+    for b in 1:CLIM_N_BANDS, s in CLIM_SEASONS, c in CLIM_CLASS_NAMES)
 
 """
     climatology_regime(lat_deg, month) -> ClimatologyRegime
@@ -281,19 +323,29 @@ Regime selection is a hard lookup, so it steps discontinuously at band edges and
 boundaries. Seasons are by calendar month in both hemispheres — southern summer is
 `(band ≤ 3, :djf)`, not `:jja`.
 """
-function climatology_regime(band::Integer, season::Symbol)
+function climatology_regime(band::Integer, season::Symbol, sclass::Symbol = :low)
     1 <= band <= CLIM_N_BANDS || error("band must be in 1:$CLIM_N_BANDS, got $band")
     season in CLIM_SEASONS ||
         error("season must be one of $(CLIM_SEASONS), got :$season")
-    r = get_table(_CLIM_TABLES[(Int(band), season)])
-    isnothing(r) && error("""
-        Climatology table missing: $(_clim_relpath(band, season))
-        These ship with the package — run `data_status()` to see the search path.""")
-    return r
+    sclass in CLIM_CLASS_NAMES ||
+        error("surface class must be one of $(CLIM_CLASS_NAMES), got :$sclass")
+    # An elevated class is legitimately absent where the band has no such terrain —
+    # band 2 is almost all ocean — so fall back down the classes rather than failing.
+    # Falling back is a widening of the surface bin, never a level below ground: the
+    # coarser class always has a LOWER floor, so its grid is a subset of this one's.
+    order = CLIM_CLASS_NAMES[1:something(findfirst(==(sclass), CLIM_CLASS_NAMES), 1)]
+    for c in reverse(order)
+        r = get_table(_CLIM_TABLES[(Int(band), season, c)])
+        isnothing(r) || return r
+    end
+    error("""
+        No climatology table for band $band, $season, class :$sclass or any coarser
+        class. Expected $(_clim_relpath(band, season, sclass)); these ship with the
+        package — run `data_status()` to see the search path.""")
 end
 
-climatology_regime(lat_deg::Real, month::Integer) =
-    climatology_regime(_lat_band(lat_deg), _season_of_month(month))
+climatology_regime(lat_deg::Real, month::Integer, p_sfc::Real = 1013.25) =
+    climatology_regime(_lat_band(lat_deg), _season_of_month(month), _surface_class(p_sfc))
 
 # ── Full-level state layout ──────────────────────────────────────────────────
 #
@@ -464,15 +516,22 @@ _mirror_full_spec(spec::StateVectorSpec) =
     _clim_coverage(spec, L, p_tgt, regime) -> (ic, ir, covered)
 
 Split the full layout into the indices climatology covers (`ic`) and those it does
-not (`ir`). ERA5 stops at 1 hPa, so on a 50-level AFGL grid ~15 levels × 3 fields
-fall outside, as does every species with no table and ε.
+not (`ir`).
+
+Coverage is an **interval**, not a half-line. ERA5 stops at 1 hPa, so on a 50-level
+AFGL grid ~15 levels × 3 fields fall off the top; and the regime's surface class
+carries a pressure floor (950, 800 or 500 hPa) below which its levels would be
+underground, so a few fall off the bottom too. Both ends are handed to the
+parametric prior and stitched across by [`_conditional_extend`](@ref). Every species
+with no table, and ε, are uncovered everywhere.
 
 `ic` comes out ascending and block-ordered, which `_conditional_extend` relies on to
 line up with the empirical block.
 """
 function _clim_coverage(spec::StateVectorSpec, L::_FullLayout,
                         p_tgt::Vector{Float64}, r::ClimatologyRegime)
-    covered = p_tgt .>= minimum(r.pressure)          # above the ceiling ⇒ no climatology
+    covered = (p_tgt .>= minimum(r.pressure)) .&     # above ERA5's 1 hPa ceiling
+              (p_tgt .<= maximum(r.pressure))        # below this class's floor
     ic = Int[]
     spec.include_temperature && append!(ic, L.temp_range[covered])
     for (sp, rng) in L.vmr_ranges
@@ -655,10 +714,14 @@ function climatology_prior(spec::StateVectorSpec, base_prof::AtmosphericProfile,
     return xa, Sa
 end
 
+# The profile knows its own surface pressure, so the surface class selects itself:
+# a plateau scene gets the plateau regime without the caller having to ask for it.
 climatology_prior(spec::StateVectorSpec, base_prof::AtmosphericProfile,
                   lat_deg::Real, month::Integer; kwargs...) =
-    climatology_prior(spec, base_prof, climatology_regime(lat_deg, month); kwargs...)
+    climatology_prior(spec, base_prof,
+                      climatology_regime(lat_deg, month,
+                                         maximum(base_prof.pressure)); kwargs...)
 
 climatology_prior(spec::StateVectorSpec, base_prof::AtmosphericProfile,
-                  band::Integer, season::Symbol; kwargs...) =
-    climatology_prior(spec, base_prof, climatology_regime(band, season); kwargs...)
+                  band::Integer, season::Symbol, sclass::Symbol = :low; kwargs...) =
+    climatology_prior(spec, base_prof, climatology_regime(band, season, sclass); kwargs...)

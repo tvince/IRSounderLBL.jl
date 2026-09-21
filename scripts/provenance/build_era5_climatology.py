@@ -76,7 +76,37 @@ VMR_FLOOR = 1e-30
 # at ~1e-5 and costs ~2 characters per entry.
 CORR_SCALE = 1e6
 
-FORMAT_VERSION = 1
+# Surface-pressure classes. A regime is (latitude band, season, surface class), because
+# latitude alone mixes atmospheres that share nothing but a parallel: band 1 is 43%
+# Southern Ocean at ~999 hPa and 57% Antarctic plateau at ~704 hPa, two populations 300
+# hPa apart whose blended mean describes neither.
+#
+# Each class is a half-open surface-pressure bin, and its LOWER EDGE is also its
+# pressure floor: every column in the bin has p_sfc >= that edge, so every level at or
+# above it is real air for every contributing column. That is what removes the need for
+# a global --min-surface-pressure cut, and with it the conditional-sampling bias the cut
+# introduced (keeping only the anticyclonic tail of a stormy region).
+#
+#   name    p_sfc bin (hPa)    floor   levels   dim
+#   low     >= 950             950     35       106
+#   mid     800 - 950          800     29        88
+#   high    500 - 800          500     22        67
+#
+# Columns below 500 hPa (Himalayan and Andean summits) are dropped: too few for their own
+# covariance, and nothing in the IASI workflow sounds them.
+# A covariance needs more than n > dim. At n/dim just above 1 the sample correlation is
+# full rank on paper and numerically singular in fact: measured on the trial set, the
+# four tables with n/dim < 1.5 had lambda_min between 4.8e-07 and -3.0e-15, while every
+# table at n/dim >= 1.5 had lambda_min >= 1.1e-04 - three orders of magnitude apart, a
+# sharp cliff. Require 3x so the empirical block carries information rather than noise.
+# Every class clears this at full-run volume; it only bites on short trial runs.
+MIN_SAMPLE_RATIO = 3.0
+
+SURFACE_CLASSES = (("low", 950.0, float("inf")),
+                   ("mid", 800.0, 950.0),
+                   ("high", 500.0, 800.0))
+
+FORMAT_VERSION = 2
 
 
 def lat_band(lat_deg):
@@ -223,8 +253,114 @@ def select_times(ds, y0, y1, stride_days):
     return idx[:: max(stride_days, 1)], yrs, mon
 
 
+def matern_prior(levels, sigma_T=2.0, sigma_vmr=0.5, L_T=1.0, L_vmr=1.0, sigma_tsfc=2.0,
+                 jitter=1e-6):
+    """build_sa's default prior on `levels`: Matern-5/2 in log-pressure, scalar sigma per
+    field, no cross-field covariance.
+
+    This duplicates `_corr(Val(:matern52), r)` and `_corr_block` from
+    src/Estimation/sa_builder.jl. The duplication is deliberate - the holdout statistic
+    has to be computable by the generator alone, with no Julia in the loop - but it is a
+    second copy of a formula, so keep it in step with the Julia one.
+    """
+    x = np.log(np.asarray(levels, dtype=np.float64))
+    n = len(x)
+
+    def block(sig, L):
+        r = np.abs(x[:, None] - x[None, :]) / L
+        c = (1.0 + np.sqrt(5.0) * r + 5.0 * r ** 2 / 3.0) * np.exp(-np.sqrt(5.0) * r)
+        return (sig ** 2) * c
+
+    dim = 3 * n + 1
+    S = np.zeros((dim, dim))
+    S[0:n, 0:n] = block(sigma_T, L_T)
+    S[n:2 * n, n:2 * n] = block(sigma_vmr, L_vmr)
+    S[2 * n:3 * n, 2 * n:3 * n] = block(sigma_vmr, L_vmr)
+    S[-1, -1] = sigma_tsfc ** 2
+
+    # Jitter is NOT cosmetic here. Matern-5/2 at L=1 on 35 levels is condition 1.5e10
+    # (lambda_min 4.7e-09) - it declares fine vertical structure essentially impossible,
+    # so any real residual with a component in those directions sends d2 to ~3e4. That
+    # measures the kernel's near-null space, not its physics, and scoring the
+    # climatology against it would be a strawman win. build_sa exposes `jitter` for
+    # exactly this; 1e-6 brings the condition number to ~2e7 and the comparison then
+    # reflects calibration. Note this is a DEPARTURE from build_sa's own default of 0 -
+    # the shipped default really is the badly conditioned one.
+    if jitter > 0:
+        S[np.diag_indices_from(S)] *= (1.0 + jitter)
+    return S
+
+
+class Holdout:
+    """Streaming prior-consistency statistics for one regime.
+
+    Two numbers, because one is not enough.
+
+    **d2/n.** For a calibrated Gaussian prior a held-out truth gives
+    d2 = (x-xa)' Sa^-1 (x-xa) ~ chi2_n, so E[d2]/n = 1. With z = L^-1 (x-xa),
+
+        E[d2]/n = ||mean(z)||^2 / n  +  mean(var(z))
+                   the mean is off       the spread is wrong
+
+    and the two want different fixes, so the split is reported. The identity is exact:
+    E[z_i^2] = var(z_i) + mean(z_i)^2.
+
+    **But d2/n is blind to correlation.** E[d2]/n = tr(Sa^-1 Sigma)/n, and any Sa with
+    the right diagonal gives tr(D^-1 Sigma) = sum_i Sigma_ii/Sigma_ii = n exactly, however
+    wrong its off-diagonals are. Measured: a diagonal prior scored 1.0008 on a sample with
+    strong correlations. Since the cross-field blocks are the entire point of these
+    tables, d2/n alone would grade them on the one thing they are not for.
+
+    **nll/n.** The proper score, (d2 + logdet Sa)/n, dropping the constant n*log(2*pi).
+    Hadamard: det Sa <= prod Sa_ii with equality only when Sa is diagonal, so among priors
+    sharing a diagonal the one that captures real correlation has the smaller logdet and
+    wins. Not self-normalizing - compare priors on the same sample, lower is better.
+    """
+
+    def __init__(self, dim, Lc, Lm):
+        self.dim = dim
+        self.Lc, self.Lm = Lc, Lm
+        self.logdet_c = 2.0 * float(np.log(np.diag(Lc)).sum())
+        self.logdet_m = 2.0 * float(np.log(np.diag(Lm)).sum())
+        # Condition of each prior, reported so a reader can tell a calibration result
+        # from a conditioning artefact.
+        self.cond_c = float(np.linalg.cond(Lc)) ** 2
+        self.cond_m = float(np.linalg.cond(Lm)) ** 2
+        self.n = 0
+        self.sz = np.zeros(dim)
+        self.sz2 = np.zeros(dim)
+        self.d2 = 0.0            # climatology prior
+        self.d2_par = 0.0        # flat-sigma Matern baseline, SAME mean
+
+    def add(self, R):
+        """R is (n_samples, dim) of x - xa."""
+        z = np.linalg.solve(self.Lc, R.T).T
+        self.n += z.shape[0]
+        self.sz += z.sum(axis=0)
+        self.sz2 += (z ** 2).sum(axis=0)
+        self.d2 += float((z ** 2).sum())
+        zm = np.linalg.solve(self.Lm, R.T).T
+        self.d2_par += float((zm ** 2).sum())
+
+    def report(self):
+        if self.n == 0:
+            return None
+        mean_z = self.sz / self.n
+        var_z = self.sz2 / self.n - mean_z ** 2
+        d2n = self.d2 / (self.n * self.dim)
+        d2n_par = self.d2_par / (self.n * self.dim)
+        return dict(n=self.n, d2n=d2n,
+                    cond=self.cond_c, cond_par=self.cond_m,
+                    bias=float(mean_z @ mean_z) / self.dim,
+                    spread=float(var_z.mean()),
+                    d2n_par=d2n_par,
+                    nll=d2n + self.logdet_c / self.dim,
+                    nll_par=d2n_par + self.logdet_m / self.dim)
+
+
 def write_regime(path, band, season, levels, mean, sd, corr, h2o_lin, o3_lin,
-                 n, n_time, n_eff, alpha_lw, eigs, args, holdout):
+                 n, n_time, n_eff, alpha_lw, eigs, args, holdout,
+                 sclass="low", p_lo=950.0, p_hi=float("inf")):
     n_lev = len(levels)
     T_, Q_, O_ = slice(0, n_lev), slice(n_lev, 2 * n_lev), slice(2 * n_lev, 3 * n_lev)
     year = dt.date.today().year
@@ -238,14 +374,25 @@ def write_regime(path, band, season, levels, mean, sd, corr, h2o_lin, o3_lin,
           f"n_time: {n_time}  n_profiles: {n}  n_eff: {n_eff}\n")
         w(f"# lat_band: {band}  lat_range_deg: {lo},{hi}  season: {season}  "
           f"months: {','.join(str(m) for m in SEASONS[season])}\n")
+        w(f"# surface_class: {sclass}  p_sfc_lo: {p_lo:g}  p_sfc_hi: {p_hi:g}  "
+          f"pressure_floor_hPa: {p_lo:g}  n_levels: {n_lev}\n")
         w(f"# lat_stride: {args.lat_stride}  lon_stride: {args.lon_stride}  "
           f"min_surface_pressure_hPa: {args.min_surface_pressure}\n")
         w(f"# alpha_lw: {alpha_lw:.4f}  eigmin_corr: {eigs.min():.3e}  "
           f"corr_scale: {CORR_SCALE:g}\n")
         w(f"# eigvals_top10: {','.join(f'{v:.4f}' for v in eigs[::-1][:10])}\n")
         if holdout is not None:
-            w(f"# holdout d2/n ({args.holdout_years[0]}-{args.holdout_years[1]}): "
-              f"clim {holdout[0]:.3f} | build_sa default {holdout[1]:.3f}\n")
+            w(f"# holdout: years {args.holdout_years[0]}-{args.holdout_years[1]}  "
+              f"n_holdout: {holdout['n']}\n")
+            w(f"# holdout d2_over_n: {holdout['d2n']:.4f}  bias: {holdout['bias']:.4f}  "
+              f"spread: {holdout['spread']:.4f}  matern_flat_d2_over_n: "
+              f"{holdout['d2n_par']:.4f}\n")
+            w(f"# holdout nll_over_n: {holdout['nll']:.4f}  matern_flat_nll_over_n: "
+              f"{holdout['nll_par']:.4f}   (proper score, lower is better; d2 alone is "
+              f"blind to correlation)\n")
+            w(f"# holdout cond_Sa: {holdout['cond']:.3e}  matern_flat_cond_Sa: "
+              f"{holdout['cond_par']:.3e}  (matern baseline carries jitter=1e-6; "
+              f"build_sa's own default of 0 is condition ~1.5e10)\n")
         w(f"# Contains modified Copernicus Climate Change Service information {year}.\n")
         w("# Neither the European Commission nor ECMWF is responsible for any use that\n")
         w("# may be made of the Copernicus information or data it contains.\n")
@@ -278,12 +425,15 @@ def main(argv=None):
     p.add_argument("--lon-stride", type=int, default=8,
                    help="spatial thinning, ~2 deg at stride 8, beyond the synoptic "
                         "decorrelation scale, so samples are near-independent")
-    p.add_argument("--min-surface-pressure", type=float, default=1000.0,
-                   help="drop columns whose surface pressure is below this (hPa). ERA5 "
-                        "extrapolates pressure levels below ground, which is badly "
-                        "behaved for specific humidity; this biases the prior toward "
-                        "marine and lowland scenes, which must be documented")
+    p.add_argument("--min-surface-pressure", type=float, default=500.0,
+                   help="hard floor (hPa): columns below it are dropped entirely. This is "
+                        "NOT the old lowland filter - surface classes now carry their own "
+                        "pressure floors, so no column contributes to a level that is "
+                        "below its own ground. Only extreme terrain is excluded")
     p.add_argument("--out", default=os.path.join("data", "climatology"))
+    p.add_argument("--skip-holdout", action="store_true",
+                   help="do not read the held-out years; tables then ship without the "
+                        "prior-consistency statistic")
     p.add_argument("--dry-run", action="store_true",
                    help="open the store, report the time selection, write nothing")
     args = p.parse_args(argv)
@@ -310,8 +460,15 @@ def main(argv=None):
     lat = ds.latitude.values[:: args.lat_stride]
     lon_sl = slice(None, None, args.lon_stride)
     band_of_lat = np.array([lat_band(v) for v in lat])
-    acc = {(b, s): Accumulator(dim, n_lev)
-           for b in range(1, N_BANDS + 1) for s in SEASONS}
+    # Level subset per class: every level at or above the class's floor. `levels` is
+    # surface-first descending, so these are contiguous tails of the axis.
+    lev_sel = {c: np.flatnonzero(levels <= p_lo) for c, p_lo, _ in SURFACE_CLASSES}
+    for c, p_lo, _ in SURFACE_CLASSES:
+        print(f"  class {c:>4}: floor {p_lo:6.0f} hPa -> {len(lev_sel[c])} levels, "
+              f"dim {3 * len(lev_sel[c]) + 1}")
+    acc = {(b, s, c): Accumulator(3 * len(lev_sel[c]) + 1, len(lev_sel[c]))
+           for b in range(1, N_BANDS + 1) for s in SEASONS
+           for c, _, _ in SURFACE_CLASSES}
 
     os.makedirs(args.out, exist_ok=True)
     for c, ti in enumerate(t_idx, 1):
@@ -328,69 +485,168 @@ def main(argv=None):
             rows = np.flatnonzero(band_of_lat == bi)
             if rows.size == 0:
                 continue
-            m = ok[rows, :]
-            if not m.any():
-                continue
-            # (lev, lat, lon) -> (n_samples, lev) for the columns that pass the mask.
-            pick = lambda A: A[:, rows, :].reshape(n_lev, -1).T[m.ravel()]
-            V, vh, vo = build_state(pick(T), pick(q), pick(o3),
-                                    ts[rows, :].ravel()[m.ravel()])
-            good = np.isfinite(V).all(axis=1)
-            a = acc[(bi, season)]
-            a.add(V[good], vh[good], vo[good])
-            a.n_time += 1
+            spb, tsb, okb = sp[rows, :], ts[rows, :], ok[rows, :]
+            for cname, p_lo, p_hi in SURFACE_CLASSES:
+                m = okb & (spb >= p_lo) & (spb < p_hi)
+                if not m.any():
+                    continue
+                ksel = lev_sel[cname]
+                nlc = len(ksel)
+                # (lev, lat, lon) -> (n_samples, lev) on this class's levels only.
+                pick = lambda A: A[ksel][:, rows, :].reshape(nlc, -1).T[m.ravel()]
+                V, vh, vo = build_state(pick(T), pick(q), pick(o3),
+                                        tsb.ravel()[m.ravel()])
+                good = np.isfinite(V).all(axis=1)
+                a = acc[(bi, season, cname)]
+                a.add(V[good], vh[good], vo[good])
+                a.n_time += 1
         if c % 25 == 0 or c == len(t_idx):
             print(f"  [{c}/{len(t_idx)}] {str(ds.time.values[ti])[:13]}")
 
     print("\nwriting regimes")
+    print("  profile counts by band x season x surface class:")
+    for b in range(1, N_BANDS + 1):
+        for cname, _, _ in SURFACE_CLASSES:
+            row = "  ".join(f"{s}={acc[(b, s, cname)].n:>7,}" for s in SEASONS)
+            print(f"    b{b} {cname:>4}: {row}")
+
     # A regime with fewer profiles than its own dimension has a singular sample
     # covariance, and an EMPTY one divides by zero in finish(). Neither is caught
     # downstream: NaN < -1e-10 is False, so the PSD test below waves a NaN table
-    # through and it is written looking like a success. Report every deficient
-    # regime in one pass rather than dying on the first, so a single run says what
-    # the sample is missing.
-    print("  per-regime profile counts:")
+    # through and it is written looking like a success.
+    #
+    # An absent elevated class is LEGITIMATE - band 2 is almost all ocean, so there is
+    # no mid or high terrain to sample - so those are skipped with a note. A thin `low`
+    # class is a real failure: every band has lowland.
+    written, skipped, thin_low = [], {}, {}
     for b in range(1, N_BANDS + 1):
-        print("    b%d: %s" % (b, "  ".join(f"{s}={acc[(b, s)].n:>7,}" for s in SEASONS)))
-    thin = {(b, s): acc[(b, s)].n for b in range(1, N_BANDS + 1) for s in SEASONS
-            if acc[(b, s)].n <= dim}
-    if thin:
-        listing = "\n".join(f"    b{b}_{s}: {n} profiles" for (b, s), n in sorted(thin.items()))
+        for s_ in SEASONS:
+            for cname, p_lo, p_hi in SURFACE_CLASSES:
+                a = acc[(b, s_, cname)]
+                d = a.dim
+                if a.n < MIN_SAMPLE_RATIO * d:
+                    (thin_low if cname == "low" else skipped).setdefault((b, s_, cname), a.n)
+    if thin_low:
+        listing = "\n".join(f"    b{b}_{s_}_{c}: {n} profiles"
+                             for (b, s_, c), n in sorted(thin_low.items()))
         raise RuntimeError(
-            f"{len(thin)} regime(s) have too few profiles for a {dim}x{dim} covariance "
-            f"(need > {dim}):\n{listing}\n"
-            "  Widen the sample: more timesteps (--years / --time-stride), finer "
-            "--lat-stride/--lon-stride, or a lower --min-surface-pressure. Note that "
-            "band 1 is mostly Antarctica, which the 1000 hPa mask largely removes.")
+            f"{len(thin_low)} LOW-class regime(s) have fewer than "
+            f"{MIN_SAMPLE_RATIO:g}x their dimension in profiles:\n{listing}\n"
+            "  Every band has lowland, so this is a sampling failure, not absent "
+            "terrain. Widen the sample: more timesteps (--years / --time-stride) or "
+            "finer --lat-stride/--lon-stride.")
+    if skipped:
+        print(f"\n  {len(skipped)} elevated regime(s) skipped - absent terrain, or "
+              f"fewer than {MIN_SAMPLE_RATIO:g}x dim profiles:")
+        for (b, s_, c), n in sorted(skipped.items()):
+            print(f"    b{b}_{s_}_{c}: {n} profiles")
 
+    # Finish every kept regime BEFORE the holdout pass: scoring a held-out profile
+    # needs that regime's Cholesky factor, which only exists once training is done.
+    print()
+    fin = {}
     for b in range(1, N_BANDS + 1):
-        for s in SEASONS:
-            a = acc[(b, s)]
-            mean, sd, corr, h2o_lin, o3_lin = a.finish()
-            eigs = np.linalg.eigvalsh(corr)
-            if not np.isfinite(corr).all():
-                raise RuntimeError(f"b{b}_{s}: correlation contains non-finite entries")
-            if eigs.min() < -1e-10:
-                raise RuntimeError(f"b{b}_{s}: correlation not PSD ({eigs.min():.2e})")
-            # n_eff is the thinned column count, deliberately conservative. Understating
-            # it makes the advisory alpha_lw too large, which is the safe direction.
-            n_eff = a.n // max(a.n_time, 1)
-            cov = corr * np.outer(sd, sd)
-            alpha_lw = ledoit_wolf_alpha(cov, n_eff, np.eye(dim))
-            path = os.path.join(args.out, f"era5_clim_b{b}_{s}.csv")
-            write_regime(path, b, s, levels, mean, sd, corr, h2o_lin, o3_lin,
-                         a.n, a.n_time, n_eff, alpha_lw, eigs, args, None)
-            print(f"  {path}  n={a.n:,}  n_eff={n_eff:,}  "
-                  f"sd_T(sfc)={sd[0]:.2f} K  alpha_lw={alpha_lw:.3f}")
+        for s_ in SEASONS:
+            for cname, p_lo, p_hi in SURFACE_CLASSES:
+                key = (b, s_, cname)
+                if key in skipped:
+                    continue
+                a = acc[key]
+                d = a.dim
+                klev = levels[lev_sel[cname]]
+                mean, sd, corr, h2o_lin, o3_lin = a.finish()
+                eigs = np.linalg.eigvalsh(corr)
+                if not np.isfinite(corr).all():
+                    raise RuntimeError(f"b{b}_{s_}_{cname}: correlation has non-finite entries")
+                if eigs.min() < -1e-10:
+                    raise RuntimeError(f"b{b}_{s_}_{cname}: correlation not PSD ({eigs.min():.2e})")
+                cov = corr * np.outer(sd, sd)
+                try:
+                    Lc = np.linalg.cholesky(cov)
+                except np.linalg.LinAlgError as exc:
+                    raise RuntimeError(
+                        f"b{b}_{s_}_{cname}: covariance is not positive-definite, so the "
+                        f"holdout statistic cannot be computed ({exc})") from exc
+                fin[key] = dict(mean=mean, sd=sd, corr=corr, h2o=h2o_lin, o3=o3_lin,
+                                eigs=eigs, klev=klev, cov=cov, d=d, n=a.n,
+                                n_time=a.n_time, p_lo=p_lo, p_hi=p_hi,
+                                Lc=Lc, Lm=np.linalg.cholesky(matern_prior(klev)))
+
+    # ---- held-out prior consistency -------------------------------------------------
+    # E[d2]/n = 1 for a calibrated prior. Scored against the SAME mean for both priors,
+    # so the number isolates the covariance: does the climatological covariance describe
+    # the real spread better than build_sa's flat-sigma Matern?
+    hold = {}
+    if args.holdout_years and not args.skip_holdout:
+        h_idx, _, h_mon = select_times(ds, args.holdout_years[0], args.holdout_years[1],
+                                       args.time_stride)
+        print(f"  holdout {args.holdout_years[0]}-{args.holdout_years[1]}: "
+              f"{len(h_idx)} timesteps")
+        hold = {k: Holdout(v["d"], v["Lc"], v["Lm"]) for k, v in fin.items()}
+        for c, ti in enumerate(h_idx, 1):
+            season = MONTH_SEASON[int(h_mon[ti])]
+            sel = dict(time=ti, latitude=slice(None, None, args.lat_stride), longitude=lon_sl)
+            T = ds.temperature.isel(**sel).values[order]
+            q = ds.specific_humidity.isel(**sel).values[order]
+            o3 = ds.ozone_mass_mixing_ratio.isel(**sel).values[order]
+            ts = ds.skin_temperature.isel(**sel).values
+            sp = ds.surface_pressure.isel(**sel).values / 100.0
+            ok = np.isfinite(sp) & (sp >= args.min_surface_pressure) & np.isfinite(ts)
+            for bi in range(1, N_BANDS + 1):
+                rows = np.flatnonzero(band_of_lat == bi)
+                if rows.size == 0:
+                    continue
+                spb, tsb, okb = sp[rows, :], ts[rows, :], ok[rows, :]
+                for cname, p_lo, p_hi in SURFACE_CLASSES:
+                    key = (bi, season, cname)
+                    if key not in fin:
+                        continue
+                    m = okb & (spb >= p_lo) & (spb < p_hi)
+                    if not m.any():
+                        continue
+                    ksel = lev_sel[cname]
+                    nlc = len(ksel)
+                    pick = lambda A: A[ksel][:, rows, :].reshape(nlc, -1).T[m.ravel()]
+                    V, _, _ = build_state(pick(T), pick(q), pick(o3), tsb.ravel()[m.ravel()])
+                    V = np.asarray(V, dtype=np.float64)
+                    V = V[np.isfinite(V).all(axis=1)]
+                    if V.shape[0]:
+                        hold[key].add(V - fin[key]["mean"])
+            if c % 25 == 0 or c == len(h_idx):
+                print(f"  [holdout {c}/{len(h_idx)}]")
+
+    print()
+    for key in sorted(fin):
+        b, s_, cname = key
+        v = fin[key]
+        d, klev = v["d"], v["klev"]
+        # n_eff is the thinned column count, deliberately conservative. Understating
+        # it makes the advisory alpha_lw too large, which is the safe direction.
+        n_eff = v["n"] // max(v["n_time"], 1)
+        alpha_lw = ledoit_wolf_alpha(v["cov"], n_eff, np.eye(d))
+        rep = hold[key].report() if key in hold else None
+        path = os.path.join(args.out, f"era5_clim_b{b}_{s_}_{cname}.csv")
+        write_regime(path, b, s_, klev, v["mean"], v["sd"], v["corr"], v["h2o"], v["o3"],
+                     v["n"], v["n_time"], n_eff, alpha_lw, v["eigs"], args, rep,
+                     sclass=cname, p_lo=v["p_lo"], p_hi=v["p_hi"])
+        written.append(path)
+        extra = (f"  d2/n={rep['d2n']:.2f}(m {rep['d2n_par']:.2f})  "
+                 f"nll/n={rep['nll']:.2f}(m {rep['nll_par']:.2f})") if rep else ""
+        print(f"  b{b}_{s_}_{cname:<4} n={v['n']:>8,}  dim {d:>3}  "
+              f"sd_T(sfc)={v['sd'][0]:5.2f} K  a_lw={alpha_lw:.3f}{extra}")
+    print(f"\n  {len(written)} tables written to {args.out}")
 
     # Sanity gate: tropical surface H2O must land where AFGL says it does. A wet/dry
     # mixing-ratio slip would show up here and nowhere else.
-    trop = acc[(4, "jja")].h2o_lin / max(acc[(4, "jja")].n, 1)
+    # Use the LOW class: its first level is 950 hPa, near enough the surface for the
+    # AFGL comparison, and it is the only class guaranteed to be populated.
+    ta = acc[(4, "jja", "low")]
+    trop = ta.h2o_lin / max(ta.n, 1)
     if not (0.005 < trop[0] < 0.035):
-        raise RuntimeError(f"tropical surface vmr_H2O = {trop[0]:.4e}, expected ~0.02-0.03 "
-                           "(compare data/afgl_tropical_50lev.csv row 1) - check the "
-                           "specific-humidity conversion")
-    print(f"\ntropical surface vmr_H2O = {trop[0]:.4e}  (AFGL tropical: 2.59e-02)")
+        raise RuntimeError(f"tropical vmr_H2O at 950 hPa = {trop[0]:.4e}, expected "
+                           "~0.015-0.03 (compare data/afgl_tropical_50lev.csv) - check "
+                           "the specific-humidity conversion")
+    print(f"\ntropical vmr_H2O at 950 hPa = {trop[0]:.4e}  (AFGL tropical surface: 2.59e-02)")
     return 0
 
 
