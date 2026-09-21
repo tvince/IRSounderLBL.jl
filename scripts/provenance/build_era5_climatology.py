@@ -38,8 +38,19 @@ import sys
 
 import numpy as np
 
+# The -v3 store. It is the ONLY store in the bucket carrying all five variables we
+# need: the dated 1959-2023_01_10 store and the -v2 store have no ozone and no
+# skin_temperature at all (their 3-D set is geopotential/humidity/temperature/u/v/w),
+# and the dated store additionally declares its coordinate arrays in consolidated
+# .zmetadata while never writing the chunk data, so level and time read back as fill
+# value with no error raised.
+#
+# -v3 preallocates its time axis to 1900-01-01..2050-12-31 and returns fill values
+# outside the real record - verified 2026-09-20 that 2050 is non-finite. That is
+# harmless here because timesteps are selected by year, and the surface-pressure
+# mask plus the per-regime sample-count guard below would catch an all-fill read.
 STORE = ("gs://gcp-public-data-arco-era5/ar/"
-         "1959-2023_01_10-full_37-1h-0p25deg-chunk-1.zarr")
+         "full_37-1h-0p25deg-chunk-1.zarr-v3")
 
 # Molar masses (g/mol), CIPM/IUPAC.
 M_DRY, M_H2O, M_O3 = 28.9644, 18.01528, 47.9982
@@ -111,24 +122,44 @@ class Accumulator:
         self.h2o_lin = np.zeros(n_lev, dtype=np.float64)
         self.o3_lin = np.zeros(n_lev, dtype=np.float64)
         self.n_time = 0
+        # Origin for the sums. ERA5 ships float32 and some components have a huge mean
+        # relative to their spread - ln VMR_H2O at 20 hPa has mean ~ -12.7 and sd ~ 0.018
+        # - so sum(v v') and n*mean^2 agree to ~6 digits and their difference is pure
+        # rounding. Measured: that component's variance came out NEGATIVE (-1.8e-4
+        # against a true 3.1e-4). Accumulating (v - shift) in float64 removes the
+        # cancellation; the shift cancels exactly out of the covariance.
+        self.shift = None
 
     def add(self, V, h2o, o3):
         """V is (n_samples, dim); h2o/o3 are (n_samples, n_lev) linear VMR."""
-        self.n += V.shape[0]
-        self.s1 += V.sum(axis=0)
-        self.s2 += V.T @ V
+        V = np.asarray(V, dtype=np.float64)     # float32 in => the matmul loses the variance
+        if self.shift is None and V.shape[0] > 0:
+            self.shift = V[0].copy()
+        Vc = V - self.shift
+        self.n += Vc.shape[0]
+        self.s1 += Vc.sum(axis=0)
+        self.s2 += Vc.T @ Vc
         self.h2o_lin += h2o.sum(axis=0)
         self.o3_lin += o3.sum(axis=0)
 
     def finish(self):
         if self.n < 2:
             raise RuntimeError(f"regime has only {self.n} samples")
-        mean = self.s1 / self.n
-        cov = (self.s2 - self.n * np.outer(mean, mean)) / (self.n - 1)
+        m1 = self.s1 / self.n                   # mean of the SHIFTED sample
+        mean = self.shift + m1
+        cov = (self.s2 - self.n * np.outer(m1, m1)) / (self.n - 1)
         cov = 0.5 * (cov + cov.T)
-        sd = np.sqrt(np.diag(cov))
-        if not np.all(sd > 0):
-            raise RuntimeError("zero variance in a component")
+        d = np.diag(cov)
+        if not np.all(d > 0):
+            bad = np.flatnonzero(~(d > 0))
+            n_lev = (self.dim - 1) // 3
+            names = []
+            for j in bad[:8]:
+                blk = ("T", "lnH2O", "lnO3")[j // n_lev] if j < 3 * n_lev else "Tskin"
+                names.append(f"{blk}[{j % n_lev}] var={d[j]:.3e}")
+            raise RuntimeError("non-positive variance in " + str(len(bad)) +
+                               " component(s): " + "; ".join(names))
+        sd = np.sqrt(d)
         corr = cov / np.outer(sd, sd)
         np.fill_diagonal(corr, 1.0)
         # Clip the tiny negative eigenvalues that finite precision leaves behind, then
@@ -312,11 +343,33 @@ def main(argv=None):
             print(f"  [{c}/{len(t_idx)}] {str(ds.time.values[ti])[:13]}")
 
     print("\nwriting regimes")
+    # A regime with fewer profiles than its own dimension has a singular sample
+    # covariance, and an EMPTY one divides by zero in finish(). Neither is caught
+    # downstream: NaN < -1e-10 is False, so the PSD test below waves a NaN table
+    # through and it is written looking like a success. Report every deficient
+    # regime in one pass rather than dying on the first, so a single run says what
+    # the sample is missing.
+    print("  per-regime profile counts:")
+    for b in range(1, N_BANDS + 1):
+        print("    b%d: %s" % (b, "  ".join(f"{s}={acc[(b, s)].n:>7,}" for s in SEASONS)))
+    thin = {(b, s): acc[(b, s)].n for b in range(1, N_BANDS + 1) for s in SEASONS
+            if acc[(b, s)].n <= dim}
+    if thin:
+        listing = "\n".join(f"    b{b}_{s}: {n} profiles" for (b, s), n in sorted(thin.items()))
+        raise RuntimeError(
+            f"{len(thin)} regime(s) have too few profiles for a {dim}x{dim} covariance "
+            f"(need > {dim}):\n{listing}\n"
+            "  Widen the sample: more timesteps (--years / --time-stride), finer "
+            "--lat-stride/--lon-stride, or a lower --min-surface-pressure. Note that "
+            "band 1 is mostly Antarctica, which the 1000 hPa mask largely removes.")
+
     for b in range(1, N_BANDS + 1):
         for s in SEASONS:
             a = acc[(b, s)]
             mean, sd, corr, h2o_lin, o3_lin = a.finish()
             eigs = np.linalg.eigvalsh(corr)
+            if not np.isfinite(corr).all():
+                raise RuntimeError(f"b{b}_{s}: correlation contains non-finite entries")
             if eigs.min() < -1e-10:
                 raise RuntimeError(f"b{b}_{s}: correlation not PSD ({eigs.min():.2e})")
             # n_eff is the thinned column count, deliberately conservative. Understating
