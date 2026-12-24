@@ -3,16 +3,32 @@ Build the ERA5-derived climatology prior tables consumed by `climatology_prior`
 (src/Estimation/climatology.jl): per-regime means, standard deviations and the JOINT
 correlation of [T, ln VMR_H2O, ln VMR_O3, T_skin] on the 37 native ERA5 pressure levels.
 
-Writes data/climatology/era5_clim_b<1..6>_<djf|mam|jja|son>.csv — 24 regimes
-(6 latitude bands x 4 calendar seasons), ~32 kB each, ~0.8 MB total.
+Writes data/climatology/era5_clim_b<1..6>_<djf|mam|jja|son>_<low|mid|high>.csv - up to
+72 regimes (6 latitude bands x 4 calendar seasons x 3 surface-pressure classes), 19-45 kB
+each, ~2.3 MB total. Absent or thin elevated classes are skipped, not written.
 
 **You do not need to run this.** The outputs are committed. Re-run it only to change the
 sampling, the regime binning, or the reference period.
 
-Source: gs://gcp-public-data-arco-era5/ar/1959-2023_01_10-full_37-1h-0p25deg-chunk-1.zarr
-This is the FROZEN dated store, deliberately. The rolling `...chunk-1.zarr-v3` store
-preallocates its time axis to 2051-01-01 and returns fill values past the real data, so
-index-based slicing of it silently yields garbage.
+Source: gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3 - the only
+store in the bucket with all five variables; see STORE below for why the others fail.
+
+Resumable. A full run reads ~770 global fields (~360 GB, streamed - nothing is cached on
+disk). The training years are split into --segments (default 10) interleaved segments, and
+the running sums are checkpointed to --state-dir after EVERY timestep, so the run can be
+stopped at any moment (Ctrl-C, sleep, network loss) and resumed by re-running the same
+command; at most one ~470 MB read is repeated. Segments are interleaved in time (segment
+k takes every 10th timestep starting at the k-th), so each one spans all 30 years and all
+seasons. They can be run in any order, one at a time with --segment K, or on different
+machines that share the state directory (never two processes on the SAME segment). The
+held-out years and the table writing run once every segment is complete, and the
+held-out pass is checkpointed the same way. The result is identical however the run was
+split or interrupted: segments are merged in a fixed order at the end.
+
+    python3 scripts/provenance/build_era5_climatology.py --dry-run      # plan, no reads
+    python3 scripts/provenance/build_era5_climatology.py --segment 1    # one segment
+    python3 scripts/provenance/build_era5_climatology.py --status       # offline progress
+    python3 scripts/provenance/build_era5_climatology.py                # everything left
 
 Levels are NOT regridded here. ERA5's own 37 pressure levels are shipped as-is, because
 each AFGL atmosphere has its own pressure grid (see build_afgl_atmospheres.py) and a
@@ -26,6 +42,8 @@ Requires a scientific Python stack, unlike the other provenance scripts:
 
     python3 scripts/provenance/build_era5_climatology.py --years 1991 2020
 
+The self-test (numpy only, no network) is scripts/provenance/test_build_era5_climatology.py.
+
 Contains modified Copernicus Climate Change Service information.
 Neither the European Commission nor ECMWF is responsible for any use that may be made of
 the Copernicus information or data it contains.
@@ -33,8 +51,10 @@ the Copernicus information or data it contains.
 
 import argparse
 import datetime as dt
+import json
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -171,6 +191,56 @@ class Accumulator:
         self.s2 += Vc.T @ Vc
         self.h2o_lin += h2o.sum(axis=0)
         self.o3_lin += o3.sum(axis=0)
+
+    # ---- checkpointing --------------------------------------------------------------
+    def to_arrays(self, prefix):
+        """Exact float64 state under `prefix/...` keys, for np.savez."""
+        shift = self.shift if self.shift is not None else np.full(self.dim, np.nan)
+        return {f"{prefix}/n": np.int64(self.n), f"{prefix}/n_time": np.int64(self.n_time),
+                f"{prefix}/s1": self.s1, f"{prefix}/s2": self.s2,
+                f"{prefix}/h2o_lin": self.h2o_lin, f"{prefix}/o3_lin": self.o3_lin,
+                f"{prefix}/shift": shift}
+
+    @classmethod
+    def from_arrays(cls, z, prefix, dim, n_lev):
+        a = cls(dim, n_lev)
+        if z[f"{prefix}/s2"].shape != (dim, dim):
+            raise RuntimeError(f"checkpoint {prefix}: dim {z[f'{prefix}/s2'].shape} != {dim}")
+        a.n, a.n_time = int(z[f"{prefix}/n"]), int(z[f"{prefix}/n_time"])
+        a.s1, a.s2 = z[f"{prefix}/s1"].copy(), z[f"{prefix}/s2"].copy()
+        a.h2o_lin, a.o3_lin = z[f"{prefix}/h2o_lin"].copy(), z[f"{prefix}/o3_lin"].copy()
+        shift = z[f"{prefix}/shift"]
+        a.shift = None if np.isnan(shift).all() else shift.copy()
+        return a
+
+    def merge(self, other):
+        """Fold another accumulator's sample into this one.
+
+        Each segment chose its own shift (its first sample), so the other's sums are
+        re-expressed about THIS shift before adding. With Vc_o = V - shift_o and
+        delta = shift_o - shift_self, V - shift_self = Vc_o + delta, so
+
+            sum(V - shift_self)                = s1_o + n_o delta
+            sum((V - shift_self)(V - shift_self)') = s2_o + s1_o delta' + delta s1_o' + n_o delta delta'
+
+        delta is a difference of two profiles from the same regime - spread-sized, not
+        mean-sized - so this does not reintroduce the float cancellation the shift exists
+        to remove.
+        """
+        self.n_time += other.n_time
+        self.h2o_lin += other.h2o_lin
+        self.o3_lin += other.o3_lin
+        if other.n == 0:
+            return
+        if self.n == 0:
+            self.n, self.shift = other.n, other.shift.copy()
+            self.s1, self.s2 = other.s1.copy(), other.s2.copy()
+            return
+        delta = other.shift - self.shift
+        self.s2 += (other.s2 + np.outer(other.s1, delta) + np.outer(delta, other.s1)
+                    + other.n * np.outer(delta, delta))
+        self.s1 += other.s1 + other.n * delta
+        self.n += other.n
 
     def finish(self):
         if self.n < 2:
@@ -342,6 +412,16 @@ class Holdout:
         zm = np.linalg.solve(self.Lm, R.T).T
         self.d2_par += float((zm ** 2).sum())
 
+    def to_arrays(self, prefix):
+        return {f"{prefix}/n": np.int64(self.n), f"{prefix}/sz": self.sz,
+                f"{prefix}/sz2": self.sz2, f"{prefix}/d2": np.float64(self.d2),
+                f"{prefix}/d2_par": np.float64(self.d2_par)}
+
+    def load_arrays(self, z, prefix):
+        self.n = int(z[f"{prefix}/n"])
+        self.sz, self.sz2 = z[f"{prefix}/sz"].copy(), z[f"{prefix}/sz2"].copy()
+        self.d2, self.d2_par = float(z[f"{prefix}/d2"]), float(z[f"{prefix}/d2_par"])
+
     def report(self):
         if self.n == 0:
             return None
@@ -413,7 +493,286 @@ def write_regime(path, band, season, levels, mean, sd, corr, h2o_lin, o3_lin,
             w(",".join(str(int(round(CORR_SCALE * corr[i, j]))) for j in range(i + 1)) + "\n")
 
 
-def main(argv=None):
+# ---- resumable run: plan, checkpoints, segments ---------------------------------------
+
+DEFAULT_STATE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "IRSounderLBL",
+                                 "era5_climatology")
+STATE_VERSION = 1
+GB_PER_READ = 0.47      # five variables of one global timestep; chunks are [1,37,721,1440]
+RETRY_DELAYS_S = (15, 60, 240)
+
+REGIMES = [(b, s, c) for b in range(1, N_BANDS + 1) for s in SEASONS
+           for c, _, _ in SURFACE_CLASSES]
+
+
+def regime_name(key):
+    b, s, c = key
+    return f"b{b}_{s}_{c}"
+
+
+class Plan:
+    """Everything derived from the store and the arguments, before any field is read."""
+
+    def __init__(self, ds, args):
+        # ERA5's level coordinate ascends (1 -> 1000 hPa). Reverse to surface-first, the
+        # AtmosphericProfile convention throughout this package.
+        self.order = np.argsort(-ds.level.values)
+        self.levels = ds.level.values[self.order]
+        self.t_idx, _, self.mon = select_times(ds, args.years[0], args.years[1],
+                                               args.time_stride)
+        if args.holdout_years:
+            self.h_idx, _, _ = select_times(ds, args.holdout_years[0],
+                                            args.holdout_years[1], args.time_stride)
+        else:
+            self.h_idx = np.array([], dtype=int)
+        lat = ds.latitude.values[:: args.lat_stride]
+        self.band_of_lat = np.array([lat_band(v) for v in lat])
+        # Level subset per class: every level at or above the class's floor. `levels` is
+        # surface-first descending, so these are contiguous tails of the axis.
+        self.lev_sel = {c: np.flatnonzero(self.levels <= p_lo)
+                        for c, p_lo, _ in SURFACE_CLASSES}
+        self.n_seg = args.segments
+
+    def dims(self, cname):
+        n = len(self.lev_sel[cname])
+        return 3 * n + 1, n
+
+    def segment_times(self, k):
+        """Interleaved: segment k (1-based) takes every n_seg-th timestep from the k-th, so
+        each segment spans the whole period and every season."""
+        return [int(t) for t in self.t_idx[k - 1:: self.n_seg]]
+
+    def season(self, ti):
+        return MONTH_SEASON[int(self.mon[ti])]
+
+    def new_accumulators(self):
+        return {key: Accumulator(*self.dims(key[2])) for key in REGIMES}
+
+
+def _config(args, plan):
+    """What a checkpoint depends on. Any change here invalidates the saved sums."""
+    return dict(state_version=STATE_VERSION, format_version=FORMAT_VERSION, store=STORE,
+                years=list(args.years),
+                holdout_years=list(args.holdout_years) if args.holdout_years else None,
+                time_stride=args.time_stride, lat_stride=args.lat_stride,
+                lon_stride=args.lon_stride,
+                min_surface_pressure=float(args.min_surface_pressure),
+                segments=args.segments, levels=[float(v) for v in plan.levels],
+                t_idx=[int(t) for t in plan.t_idx], h_idx=[int(t) for t in plan.h_idx])
+
+
+HOLDOUT_KEYS = ("holdout_years", "h_idx")
+
+
+def _manifest_path(state_dir):
+    return os.path.join(state_dir, "manifest.json")
+
+
+def _segment_path(state_dir, k):
+    return os.path.join(state_dir, f"segment_{k:02d}.npz")
+
+
+def _holdout_path(state_dir):
+    return os.path.join(state_dir, "holdout.npz")
+
+
+def check_manifest(state_dir, cfg):
+    """Create the manifest, or refuse to mix sums from a different configuration."""
+    os.makedirs(state_dir, exist_ok=True)
+    path = _manifest_path(state_dir)
+    if not os.path.exists(path):
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(dict(cfg, created=dt.datetime.now().isoformat(timespec="seconds")),
+                      f, indent=1)
+        os.replace(tmp, path)
+        return
+    with open(path) as f:
+        old = json.load(f)
+    # The holdout settings do not touch the training sums, so changing them (or adding
+    # --skip-holdout) is allowed; holdout.npz guards its own consistency.
+    diff = [k for k in cfg if k not in HOLDOUT_KEYS and old.get(k) != cfg[k]]
+    if not diff and any(old.get(k) != cfg[k] for k in HOLDOUT_KEYS):
+        old.update({k: cfg[k] for k in HOLDOUT_KEYS})
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(old, f, indent=1)
+        os.replace(tmp, path)
+    if diff:
+        raise SystemExit(
+            f"error: {state_dir} holds a run with different settings ({', '.join(diff)}).\n"
+            "  Its saved sums cannot be combined with this run. Either repeat the original\n"
+            "  options, or pass a fresh --state-dir (or delete that directory) to start over.")
+
+
+def _atomic_savez(path, arrays):
+    """Write-then-rename, so an interruption leaves the previous checkpoint intact."""
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        np.savez(f, **arrays)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def save_segment(path, acc, done):
+    arrays = {"state_version": np.int64(STATE_VERSION),
+              "done": np.asarray(done, dtype=np.int64)}
+    for key, a in acc.items():
+        arrays.update(a.to_arrays(regime_name(key)))
+    _atomic_savez(path, arrays)
+
+
+def load_segment(path, plan):
+    """(accumulators, done timestep list) - fresh if no checkpoint exists yet."""
+    if not os.path.exists(path):
+        return plan.new_accumulators(), []
+    with np.load(path) as z:
+        if int(z["state_version"]) != STATE_VERSION:
+            raise SystemExit(f"error: {path} is from an incompatible version of this script")
+        acc = {key: Accumulator.from_arrays(z, regime_name(key), *plan.dims(key[2]))
+               for key in REGIMES}
+        done = [int(t) for t in z["done"]]
+    return acc, done
+
+
+def _segment_done_count(state_dir, k):
+    path = _segment_path(state_dir, k)
+    if not os.path.exists(path):
+        return 0
+    with np.load(path) as z:
+        return len(z["done"])
+
+
+def read_fields(ds, ti, plan, args, sleep=time.sleep):
+    """One global timestep, thinned. Retries transient network failures - a multi-hour
+    streaming run WILL see some - before giving up (the checkpoint survives either way)."""
+    sel = dict(time=ti, latitude=slice(None, None, args.lat_stride),
+               longitude=slice(None, None, args.lon_stride))
+    for attempt in range(len(RETRY_DELAYS_S) + 1):
+        try:
+            T = ds.temperature.isel(**sel).values[plan.order]        # (lev, lat, lon)
+            q = ds.specific_humidity.isel(**sel).values[plan.order]
+            o3 = ds.ozone_mass_mixing_ratio.isel(**sel).values[plan.order]
+            ts = ds.skin_temperature.isel(**sel).values
+            sp = ds.surface_pressure.isel(**sel).values / 100.0      # Pa -> hPa
+            return T, q, o3, ts, sp
+        except Exception as exc:                 # KeyboardInterrupt is not an Exception
+            if attempt == len(RETRY_DELAYS_S):
+                raise
+            wait = RETRY_DELAYS_S[attempt]
+            print(f"    read of timestep {ti} failed ({type(exc).__name__}: {exc}); "
+                  f"retry {attempt + 1}/{len(RETRY_DELAYS_S)} in {wait} s", flush=True)
+            sleep(wait)
+
+
+def regime_samples(fields, plan, args, want=None):
+    """Yield (band, class, V, vmr_h2o, vmr_o3) for every regime with columns in this
+    timestep. Rows with any non-finite component are dropped; a regime with columns but
+    no finite rows still yields (empty), so n_time counts it as before."""
+    T, q, o3, ts, sp = fields
+    ok = np.isfinite(sp) & (sp >= args.min_surface_pressure) & np.isfinite(ts)
+    for bi in range(1, N_BANDS + 1):
+        rows = np.flatnonzero(plan.band_of_lat == bi)
+        if rows.size == 0:
+            continue
+        spb, tsb, okb = sp[rows, :], ts[rows, :], ok[rows, :]
+        for cname, p_lo, p_hi in SURFACE_CLASSES:
+            if want is not None and not want(bi, cname):
+                continue
+            m = okb & (spb >= p_lo) & (spb < p_hi)
+            if not m.any():
+                continue
+            ksel = plan.lev_sel[cname]
+            nlc = len(ksel)
+            mr = m.ravel()
+            # (lev, lat, lon) -> (n_samples, lev) on this class's levels only.
+            pick = lambda A: A[ksel][:, rows, :].reshape(nlc, -1).T[mr]
+            V, vh, vo = build_state(pick(T), pick(q), pick(o3), tsb.ravel()[mr])
+            good = np.isfinite(V).all(axis=1)
+            yield bi, cname, V[good], vh[good], vo[good]
+
+
+def _fmt_eta(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
+def run_segment(k, ds, plan, args, sleep=time.sleep):
+    path = _segment_path(args.state_dir, k)
+    todo = plan.segment_times(k)
+    acc, done = load_segment(path, plan)
+    stray = set(done) - set(todo)
+    if stray:
+        raise SystemExit(f"error: {path} holds timesteps outside segment {k}")
+    done_set = set(done)
+    remaining = [ti for ti in todo if ti not in done_set]
+    if not remaining:
+        print(f"segment {k}/{plan.n_seg}: complete ({len(todo)} timesteps)")
+        return
+    print(f"segment {k}/{plan.n_seg}: {len(done)}/{len(todo)} done, {len(remaining)} to "
+          f"read (~{len(remaining) * GB_PER_READ:.0f} GB)", flush=True)
+    t0 = time.monotonic()
+    for j, ti in enumerate(remaining, 1):
+        season = plan.season(ti)
+        for bi, cname, V, vh, vo in regime_samples(read_fields(ds, ti, plan, args, sleep),
+                                                   plan, args):
+            a = acc[(bi, season, cname)]
+            a.add(V, vh, vo)
+            a.n_time += 1
+        done.append(ti)
+        save_segment(path, acc, done)
+        if j % 5 == 0 or j == len(remaining):
+            rate = (time.monotonic() - t0) / j
+            print(f"  segment {k}: {len(done)}/{len(todo)}  "
+                  f"(~{_fmt_eta(rate * (len(remaining) - j))} left in this segment)",
+                  flush=True)
+
+
+def print_status(state_dir):
+    path = _manifest_path(state_dir)
+    if not os.path.exists(path):
+        print(f"no run in {state_dir} yet")
+        return
+    with open(path) as f:
+        cfg = json.load(f)
+    n_seg, t_idx, h_idx = cfg["segments"], cfg["t_idx"], cfg["h_idx"]
+    print(f"run in {state_dir} (started {cfg.get('created', '?')}), "
+          f"years {cfg['years'][0]}-{cfg['years'][1]}")
+    left = 0
+    for k in range(1, n_seg + 1):
+        total = len(t_idx[k - 1:: n_seg])
+        n = _segment_done_count(state_dir, k)
+        left += total - n
+        mark = "complete" if n == total else ("not started" if n == 0 else "partial")
+        print(f"  segment {k:2d}: {n:3d}/{total:3d}  {mark}")
+    h_done = 0
+    if os.path.exists(_holdout_path(state_dir)):
+        with np.load(_holdout_path(state_dir)) as z:
+            h_done = len(z["done"])
+    if h_idx:
+        print(f"  holdout   : {h_done:3d}/{len(h_idx):3d}  (runs after all segments)")
+        left += len(h_idx) - h_done
+    print(f"  remaining : {left} reads, ~{left * GB_PER_READ:.0f} GB")
+
+
+def merged_training(plan, args):
+    """Merge every segment, in segment order, so the result does not depend on the order
+    in which segments were run or how often they were interrupted."""
+    missing = [k for k in range(1, plan.n_seg + 1)
+               if _segment_done_count(args.state_dir, k) < len(plan.segment_times(k))]
+    if missing:
+        raise SystemExit("error: segment(s) " + ", ".join(map(str, missing)) +
+                         " not complete; run them before the tables can be written")
+    acc = plan.new_accumulators()
+    for k in range(1, plan.n_seg + 1):
+        seg, _ = load_segment(_segment_path(args.state_dir, k), plan)
+        for key in REGIMES:
+            acc[key].merge(seg[key])
+    return acc
+
+
+def main(argv=None, ds=None, sleep=time.sleep):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     p.add_argument("--years", nargs=2, type=int, default=[1991, 2020],
                    help="reference period; 1991-2020 is the WMO normal (default)")
@@ -431,77 +790,74 @@ def main(argv=None):
                         "pressure floors, so no column contributes to a level that is "
                         "below its own ground. Only extreme terrain is excluded")
     p.add_argument("--out", default=os.path.join("data", "climatology"))
+    p.add_argument("--state-dir", default=DEFAULT_STATE_DIR,
+                   help="where checkpoints live (~5 MB per segment); default %(default)s")
+    p.add_argument("--segments", type=int, default=10,
+                   help="number of interleaved training segments (default 10)")
+    p.add_argument("--segment", type=int, nargs="+", metavar="K",
+                   help="run only these segments (1-based), then stop without writing "
+                        "tables. Without it, every unfinished segment runs, then the "
+                        "holdout pass, then the tables are written")
+    p.add_argument("--status", action="store_true",
+                   help="print progress from --state-dir and exit (no network)")
     p.add_argument("--skip-holdout", action="store_true",
                    help="do not read the held-out years; tables then ship without the "
                         "prior-consistency statistic")
     p.add_argument("--dry-run", action="store_true",
-                   help="open the store, report the time selection, write nothing")
+                   help="open the store, report the plan, read and write nothing")
     args = p.parse_args(argv)
+    if args.skip_holdout:
+        args.holdout_years = None
 
-    import xarray as xr
+    if args.status:
+        print_status(args.state_dir)
+        return 0
+    if args.segments < 1:
+        p.error("--segments must be >= 1")
+    if args.segment and not all(1 <= k <= args.segments for k in args.segment):
+        p.error(f"--segment values must be between 1 and {args.segments}")
 
-    print(f"opening {STORE}")
-    ds = xr.open_zarr(STORE, chunks=None, storage_options={"token": "anon"})
+    if ds is None:
+        import xarray as xr
+        print(f"opening {STORE}")
+        ds = xr.open_zarr(STORE, chunks=None, storage_options={"token": "anon"})
 
-    # ERA5's level coordinate ascends (1 -> 1000 hPa). Reverse to surface-first, which is
-    # the AtmosphericProfile convention throughout this package.
-    order = np.argsort(-ds.level.values)
-    levels = ds.level.values[order]
-    n_lev = len(levels)
-    dim = 3 * n_lev + 1
-    print(f"  {n_lev} levels, {levels[0]:.0f} -> {levels[-1]:.0f} hPa (surface-first)")
-
-    t_idx, yrs, mon = select_times(ds, args.years[0], args.years[1], args.time_stride)
-    print(f"  {len(t_idx)} timesteps in {args.years[0]}-{args.years[1]}")
+    plan = Plan(ds, args)
+    print(f"  {len(plan.levels)} levels, {plan.levels[0]:.0f} -> {plan.levels[-1]:.0f} hPa "
+          f"(surface-first)")
+    print(f"  {len(plan.t_idx)} timesteps in {args.years[0]}-{args.years[1]}, "
+          f"{plan.n_seg} segments of ~{len(plan.t_idx) // plan.n_seg} "
+          f"(~{len(plan.t_idx) / plan.n_seg * GB_PER_READ:.0f} GB each)")
+    if args.holdout_years:
+        print(f"  {len(plan.h_idx)} holdout timesteps in {args.holdout_years[0]}-"
+              f"{args.holdout_years[1]} (~{len(plan.h_idx) * GB_PER_READ:.0f} GB, after "
+              f"the segments)")
+    for c, p_lo, _ in SURFACE_CLASSES:
+        d, n = plan.dims(c)
+        print(f"  class {c:>4}: floor {p_lo:6.0f} hPa -> {n} levels, dim {d}")
     if args.dry_run:
         print("  --dry-run: stopping before any read")
         return 0
 
-    lat = ds.latitude.values[:: args.lat_stride]
-    lon_sl = slice(None, None, args.lon_stride)
-    band_of_lat = np.array([lat_band(v) for v in lat])
-    # Level subset per class: every level at or above the class's floor. `levels` is
-    # surface-first descending, so these are contiguous tails of the axis.
-    lev_sel = {c: np.flatnonzero(levels <= p_lo) for c, p_lo, _ in SURFACE_CLASSES}
-    for c, p_lo, _ in SURFACE_CLASSES:
-        print(f"  class {c:>4}: floor {p_lo:6.0f} hPa -> {len(lev_sel[c])} levels, "
-              f"dim {3 * len(lev_sel[c]) + 1}")
-    acc = {(b, s, c): Accumulator(3 * len(lev_sel[c]) + 1, len(lev_sel[c]))
-           for b in range(1, N_BANDS + 1) for s in SEASONS
-           for c, _, _ in SURFACE_CLASSES}
+    check_manifest(args.state_dir, _config(args, plan))
+    print(f"  checkpoints: {args.state_dir}")
+    try:
+        for k in (args.segment or range(1, plan.n_seg + 1)):
+            run_segment(k, ds, plan, args, sleep)
+        if args.segment:
+            print()
+            print_status(args.state_dir)
+            return 0
+        return finish(ds, plan, args, sleep)
+    except KeyboardInterrupt:
+        print("\ninterrupted - progress is saved through the last completed timestep.\n"
+              "Re-run the same command to resume.")
+        return 130
 
-    os.makedirs(args.out, exist_ok=True)
-    for c, ti in enumerate(t_idx, 1):
-        season = MONTH_SEASON[int(mon[ti])]
-        sel = dict(time=ti, latitude=slice(None, None, args.lat_stride), longitude=lon_sl)
-        T = ds.temperature.isel(**sel).values[order]        # (lev, lat, lon)
-        q = ds.specific_humidity.isel(**sel).values[order]
-        o3 = ds.ozone_mass_mixing_ratio.isel(**sel).values[order]
-        ts = ds.skin_temperature.isel(**sel).values
-        sp = ds.surface_pressure.isel(**sel).values / 100.0   # Pa -> hPa
 
-        ok = np.isfinite(sp) & (sp >= args.min_surface_pressure) & np.isfinite(ts)
-        for bi in range(1, N_BANDS + 1):
-            rows = np.flatnonzero(band_of_lat == bi)
-            if rows.size == 0:
-                continue
-            spb, tsb, okb = sp[rows, :], ts[rows, :], ok[rows, :]
-            for cname, p_lo, p_hi in SURFACE_CLASSES:
-                m = okb & (spb >= p_lo) & (spb < p_hi)
-                if not m.any():
-                    continue
-                ksel = lev_sel[cname]
-                nlc = len(ksel)
-                # (lev, lat, lon) -> (n_samples, lev) on this class's levels only.
-                pick = lambda A: A[ksel][:, rows, :].reshape(nlc, -1).T[m.ravel()]
-                V, vh, vo = build_state(pick(T), pick(q), pick(o3),
-                                        tsb.ravel()[m.ravel()])
-                good = np.isfinite(V).all(axis=1)
-                a = acc[(bi, season, cname)]
-                a.add(V[good], vh[good], vo[good])
-                a.n_time += 1
-        if c % 25 == 0 or c == len(t_idx):
-            print(f"  [{c}/{len(t_idx)}] {str(ds.time.values[ti])[:13]}")
+def finish(ds, plan, args, sleep=time.sleep):
+    acc = merged_training(plan, args)
+    levels = plan.levels
 
     print("\nwriting regimes")
     print("  profile counts by band x season x surface class:")
@@ -519,16 +875,13 @@ def main(argv=None):
     # no mid or high terrain to sample - so those are skipped with a note. A thin `low`
     # class is a real failure: every band has lowland.
     written, skipped, thin_low = [], {}, {}
-    for b in range(1, N_BANDS + 1):
-        for s_ in SEASONS:
-            for cname, p_lo, p_hi in SURFACE_CLASSES:
-                a = acc[(b, s_, cname)]
-                d = a.dim
-                if a.n < MIN_SAMPLE_RATIO * d:
-                    (thin_low if cname == "low" else skipped).setdefault((b, s_, cname), a.n)
+    for key in REGIMES:
+        a = acc[key]
+        if a.n < MIN_SAMPLE_RATIO * a.dim:
+            (thin_low if key[2] == "low" else skipped).setdefault(key, a.n)
     if thin_low:
         listing = "\n".join(f"    b{b}_{s_}_{c}: {n} profiles"
-                             for (b, s_, c), n in sorted(thin_low.items()))
+                            for (b, s_, c), n in sorted(thin_low.items()))
         raise RuntimeError(
             f"{len(thin_low)} LOW-class regime(s) have fewer than "
             f"{MIN_SAMPLE_RATIO:g}x their dimension in profiles:\n{listing}\n"
@@ -545,75 +898,36 @@ def main(argv=None):
     # needs that regime's Cholesky factor, which only exists once training is done.
     print()
     fin = {}
-    for b in range(1, N_BANDS + 1):
-        for s_ in SEASONS:
-            for cname, p_lo, p_hi in SURFACE_CLASSES:
-                key = (b, s_, cname)
-                if key in skipped:
-                    continue
-                a = acc[key]
-                d = a.dim
-                klev = levels[lev_sel[cname]]
-                mean, sd, corr, h2o_lin, o3_lin = a.finish()
-                eigs = np.linalg.eigvalsh(corr)
-                if not np.isfinite(corr).all():
-                    raise RuntimeError(f"b{b}_{s_}_{cname}: correlation has non-finite entries")
-                if eigs.min() < -1e-10:
-                    raise RuntimeError(f"b{b}_{s_}_{cname}: correlation not PSD ({eigs.min():.2e})")
-                cov = corr * np.outer(sd, sd)
-                try:
-                    Lc = np.linalg.cholesky(cov)
-                except np.linalg.LinAlgError as exc:
-                    raise RuntimeError(
-                        f"b{b}_{s_}_{cname}: covariance is not positive-definite, so the "
-                        f"holdout statistic cannot be computed ({exc})") from exc
-                fin[key] = dict(mean=mean, sd=sd, corr=corr, h2o=h2o_lin, o3=o3_lin,
-                                eigs=eigs, klev=klev, cov=cov, d=d, n=a.n,
-                                n_time=a.n_time, p_lo=p_lo, p_hi=p_hi,
-                                Lc=Lc, Lm=np.linalg.cholesky(matern_prior(klev)))
+    for key in REGIMES:
+        if key in skipped:
+            continue
+        b, s_, cname = key
+        p_lo, p_hi = next((lo, hi) for c, lo, hi in SURFACE_CLASSES if c == cname)
+        a = acc[key]
+        klev = levels[plan.lev_sel[cname]]
+        mean, sd, corr, h2o_lin, o3_lin = a.finish()
+        eigs = np.linalg.eigvalsh(corr)
+        if not np.isfinite(corr).all():
+            raise RuntimeError(f"b{b}_{s_}_{cname}: correlation has non-finite entries")
+        if eigs.min() < -1e-10:
+            raise RuntimeError(f"b{b}_{s_}_{cname}: correlation not PSD ({eigs.min():.2e})")
+        cov = corr * np.outer(sd, sd)
+        try:
+            Lc = np.linalg.cholesky(cov)
+        except np.linalg.LinAlgError as exc:
+            raise RuntimeError(
+                f"b{b}_{s_}_{cname}: covariance is not positive-definite, so the "
+                f"holdout statistic cannot be computed ({exc})") from exc
+        fin[key] = dict(mean=mean, sd=sd, corr=corr, h2o=h2o_lin, o3=o3_lin,
+                        eigs=eigs, klev=klev, cov=cov, d=a.dim, n=a.n,
+                        n_time=a.n_time, p_lo=p_lo, p_hi=p_hi,
+                        Lc=Lc, Lm=np.linalg.cholesky(matern_prior(klev)))
 
     # ---- held-out prior consistency -------------------------------------------------
     # E[d2]/n = 1 for a calibrated prior. Scored against the SAME mean for both priors,
     # so the number isolates the covariance: does the climatological covariance describe
     # the real spread better than build_sa's flat-sigma Matern?
-    hold = {}
-    if args.holdout_years and not args.skip_holdout:
-        h_idx, _, h_mon = select_times(ds, args.holdout_years[0], args.holdout_years[1],
-                                       args.time_stride)
-        print(f"  holdout {args.holdout_years[0]}-{args.holdout_years[1]}: "
-              f"{len(h_idx)} timesteps")
-        hold = {k: Holdout(v["d"], v["Lc"], v["Lm"]) for k, v in fin.items()}
-        for c, ti in enumerate(h_idx, 1):
-            season = MONTH_SEASON[int(h_mon[ti])]
-            sel = dict(time=ti, latitude=slice(None, None, args.lat_stride), longitude=lon_sl)
-            T = ds.temperature.isel(**sel).values[order]
-            q = ds.specific_humidity.isel(**sel).values[order]
-            o3 = ds.ozone_mass_mixing_ratio.isel(**sel).values[order]
-            ts = ds.skin_temperature.isel(**sel).values
-            sp = ds.surface_pressure.isel(**sel).values / 100.0
-            ok = np.isfinite(sp) & (sp >= args.min_surface_pressure) & np.isfinite(ts)
-            for bi in range(1, N_BANDS + 1):
-                rows = np.flatnonzero(band_of_lat == bi)
-                if rows.size == 0:
-                    continue
-                spb, tsb, okb = sp[rows, :], ts[rows, :], ok[rows, :]
-                for cname, p_lo, p_hi in SURFACE_CLASSES:
-                    key = (bi, season, cname)
-                    if key not in fin:
-                        continue
-                    m = okb & (spb >= p_lo) & (spb < p_hi)
-                    if not m.any():
-                        continue
-                    ksel = lev_sel[cname]
-                    nlc = len(ksel)
-                    pick = lambda A: A[ksel][:, rows, :].reshape(nlc, -1).T[m.ravel()]
-                    V, _, _ = build_state(pick(T), pick(q), pick(o3), tsb.ravel()[m.ravel()])
-                    V = np.asarray(V, dtype=np.float64)
-                    V = V[np.isfinite(V).all(axis=1)]
-                    if V.shape[0]:
-                        hold[key].add(V - fin[key]["mean"])
-            if c % 25 == 0 or c == len(h_idx):
-                print(f"  [holdout {c}/{len(h_idx)}]")
+    hold = run_holdout(ds, plan, args, fin, acc, sleep) if args.holdout_years else {}
 
     print()
     for key in sorted(fin):
@@ -626,6 +940,7 @@ def main(argv=None):
         alpha_lw = ledoit_wolf_alpha(v["cov"], n_eff, np.eye(d))
         rep = hold[key].report() if key in hold else None
         path = os.path.join(args.out, f"era5_clim_b{b}_{s_}_{cname}.csv")
+        os.makedirs(args.out, exist_ok=True)
         write_regime(path, b, s_, klev, v["mean"], v["sd"], v["corr"], v["h2o"], v["o3"],
                      v["n"], v["n_time"], n_eff, alpha_lw, v["eigs"], args, rep,
                      sclass=cname, p_lo=v["p_lo"], p_hi=v["p_hi"])
@@ -648,6 +963,54 @@ def main(argv=None):
                            "the specific-humidity conversion")
     print(f"\ntropical vmr_H2O at 950 hPa = {trop[0]:.4e}  (AFGL tropical surface: 2.59e-02)")
     return 0
+
+
+def run_holdout(ds, plan, args, fin, acc, sleep=time.sleep):
+    """Score the held-out years against the finished priors, checkpointed per timestep.
+
+    The checkpoint is fingerprinted with the training sample counts, so held-out sums
+    scored against one set of priors can never be resumed against another."""
+    path = _holdout_path(args.state_dir)
+    hold = {k: Holdout(v["d"], v["Lc"], v["Lm"]) for k, v in fin.items()}
+    fingerprint = np.array([acc[key].n for key in REGIMES], dtype=np.int64)
+    h_idx = np.asarray(plan.h_idx, dtype=np.int64)
+    done = []
+    if os.path.exists(path):
+        with np.load(path) as z:
+            if not np.array_equal(z["train_n"], fingerprint):
+                raise SystemExit(f"error: {path} was scored against different training "
+                                 "sums; delete it to redo the holdout pass")
+            if not np.array_equal(z["h_idx"], h_idx):
+                raise SystemExit(f"error: {path} is for different holdout years; delete "
+                                 "it to redo the holdout pass")
+            done = [int(t) for t in z["done"]]
+            for key, h in hold.items():
+                h.load_arrays(z, regime_name(key))
+    done_set = set(done)
+    remaining = [int(ti) for ti in plan.h_idx if int(ti) not in done_set]
+    print(f"  holdout {args.holdout_years[0]}-{args.holdout_years[1]}: {len(done)}/"
+          f"{len(plan.h_idx)} done, {len(remaining)} to read", flush=True)
+    hmon = plan.mon     # select_times returns the month of EVERY store index
+    t0 = time.monotonic()
+    for j, ti in enumerate(remaining, 1):
+        season = MONTH_SEASON[int(hmon[ti])]
+        want = lambda bi, cname: (bi, season, cname) in fin
+        for bi, cname, V, _, _ in regime_samples(read_fields(ds, ti, plan, args, sleep),
+                                                 plan, args, want):
+            if V.shape[0]:
+                key = (bi, season, cname)
+                hold[key].add(np.asarray(V, dtype=np.float64) - fin[key]["mean"])
+        done.append(ti)
+        arrays = {"train_n": fingerprint, "h_idx": h_idx,
+                  "done": np.asarray(done, dtype=np.int64)}
+        for key, h in hold.items():
+            arrays.update(h.to_arrays(regime_name(key)))
+        _atomic_savez(path, arrays)
+        if j % 5 == 0 or j == len(remaining):
+            rate = (time.monotonic() - t0) / j
+            print(f"  [holdout {len(done)}/{len(plan.h_idx)}]  "
+                  f"(~{_fmt_eta(rate * (len(remaining) - j))} left)", flush=True)
+    return hold
 
 
 if __name__ == "__main__":

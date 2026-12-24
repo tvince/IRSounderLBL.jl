@@ -114,7 +114,27 @@ the loader regrids as a congruence `W C W'`, which preserves positive-definitene
 Run it with `--dry-run` first: it opens the store and reports the time selection without
 reading any data. Each timestep costs a full global field (~470 MB; the chunk shape is
 `[1, 37, 721, 1440]`), so the cost scales with the number of **timesteps**, not with how
-aggressively the sample is thinned in space.
+aggressively the sample is thinned in space. The default run reads 720 training and 48
+held-out timesteps, about 360 GB, **streamed**: nothing is cached on disk.
+
+The run is **resumable**. The 720 training timesteps are split into 10 interleaved
+segments of 72 (`--segments`), each spanning all 30 years and every season, and the
+running sums are checkpointed to `--state-dir` (default
+`~/.cache/IRSounderLBL/era5_climatology`, ~5 MB per segment) after every timestep. Stop
+it at any point and re-run the same command to carry on; at most one read is repeated.
+
+    build_era5_climatology.py --segment 1     # one segment (~34 GB), then stop
+    build_era5_climatology.py --status        # progress, offline
+    build_era5_climatology.py                 # every unfinished segment, then the
+                                              # held-out pass (~23 GB), then the tables
+
+Segments may be run in any order, or on different machines sharing the state directory,
+but never two processes on the same segment. They are merged in a fixed order at the end,
+so the tables are byte-identical however the run was split or interrupted.
+`scripts/provenance/test_build_era5_climatology.py` checks exactly that against a
+synthetic store, with no network. Changing a training option (years, strides, segment
+count) on an existing state directory is refused rather than mixed in. Transient read
+failures are retried three times (15 s, 1 min, 4 min) before the run stops.
 
 You do not need to run this — the outputs are committed. It needs a scientific Python
 stack (`pip install xarray zarr gcsfs dask numpy`), unlike the other provenance scripts.
