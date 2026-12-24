@@ -122,6 +122,18 @@ CORR_SCALE = 1e6
 # Every class clears this at full-run volume; it only bites on short trial runs.
 MIN_SAMPLE_RATIO = 3.0
 
+# ...but the profile count above overstates independence: a regime seen as the same few
+# grid columns at every timestep has n in the hundreds and almost no spatial information.
+# Measured on the 1991-2020 run: b2_*_high (the southern-midlatitude high class) held 540
+# profiles - clearing 3x dim = 201 - from just THREE columns, and its Ledoit-Wolf
+# shrinkage came out at 1.0, i.e. "discard the sample correlation entirely". Two guards
+# on the effective sample, n_eff = n / n_time (independent columns, conservative):
+#   - fewer than MIN_EFF_COLUMNS columns cannot describe a regional covariance at all;
+#   - alpha_lw > MAX_ALPHA_LW means the sample correlation is more noise than signal.
+# A skipped elevated class falls back to the coarser class in the loader, which is safe.
+MIN_EFF_COLUMNS = 10
+MAX_ALPHA_LW = 0.5
+
 SURFACE_CLASSES = (("low", 950.0, float("inf")),
                    ("mid", 800.0, 950.0),
                    ("high", 500.0, 800.0))
@@ -897,7 +909,7 @@ def finish(ds, plan, args, sleep=time.sleep):
     # Finish every kept regime BEFORE the holdout pass: scoring a held-out profile
     # needs that regime's Cholesky factor, which only exists once training is done.
     print()
-    fin = {}
+    fin, thin_eff = {}, {}
     for key in REGIMES:
         if key in skipped:
             continue
@@ -918,10 +930,35 @@ def finish(ds, plan, args, sleep=time.sleep):
             raise RuntimeError(
                 f"b{b}_{s_}_{cname}: covariance is not positive-definite, so the "
                 f"holdout statistic cannot be computed ({exc})") from exc
+        # n_eff is the thinned column count, deliberately conservative. Understating
+        # it makes the advisory alpha_lw too large, which is the safe direction.
+        n_eff = a.n // max(a.n_time, 1)
+        alpha_lw = ledoit_wolf_alpha(cov, n_eff, np.eye(a.dim))
+        if n_eff < MIN_EFF_COLUMNS or alpha_lw > MAX_ALPHA_LW:
+            why = (f"n_eff={n_eff} columns (n={a.n:,}), alpha_lw={alpha_lw:.2f}; need "
+                   f">= {MIN_EFF_COLUMNS} columns and alpha_lw <= {MAX_ALPHA_LW:g}")
+            if cname == "low":
+                raise RuntimeError(f"b{b}_{s_}_low: {why}. Every band has lowland, so "
+                                   "this is a sampling failure - widen the sample.")
+            thin_eff[key] = why
+            continue
         fin[key] = dict(mean=mean, sd=sd, corr=corr, h2o=h2o_lin, o3=o3_lin,
                         eigs=eigs, klev=klev, cov=cov, d=a.dim, n=a.n,
-                        n_time=a.n_time, p_lo=p_lo, p_hi=p_hi,
+                        n_time=a.n_time, p_lo=p_lo, p_hi=p_hi, n_eff=n_eff,
+                        alpha_lw=alpha_lw,
                         Lc=Lc, Lm=np.linalg.cholesky(matern_prior(klev)))
+    if thin_eff:
+        print(f"  {len(thin_eff)} elevated regime(s) skipped - too few independent columns:")
+        for (b, s_, c), why in sorted(thin_eff.items()):
+            print(f"    b{b}_{s_}_{c}: {why}")
+
+    # A regime that is no longer written must not leave its old table behind: the
+    # loader would pick the stale file up in preference to its class fallback.
+    for (b, s_, c) in sorted(set(skipped) | set(thin_eff)):
+        stale = os.path.join(args.out, f"era5_clim_b{b}_{s_}_{c}.csv")
+        if os.path.exists(stale):
+            os.remove(stale)
+            print(f"  removed stale {stale}")
 
     # ---- held-out prior consistency -------------------------------------------------
     # E[d2]/n = 1 for a calibrated prior. Scored against the SAME mean for both priors,
@@ -934,10 +971,7 @@ def finish(ds, plan, args, sleep=time.sleep):
         b, s_, cname = key
         v = fin[key]
         d, klev = v["d"], v["klev"]
-        # n_eff is the thinned column count, deliberately conservative. Understating
-        # it makes the advisory alpha_lw too large, which is the safe direction.
-        n_eff = v["n"] // max(v["n_time"], 1)
-        alpha_lw = ledoit_wolf_alpha(v["cov"], n_eff, np.eye(d))
+        n_eff, alpha_lw = v["n_eff"], v["alpha_lw"]
         rep = hold[key].report() if key in hold else None
         path = os.path.join(args.out, f"era5_clim_b{b}_{s_}_{cname}.csv")
         os.makedirs(args.out, exist_ok=True)

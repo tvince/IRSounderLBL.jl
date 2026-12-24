@@ -15,6 +15,8 @@ same xarray `.isel(...).values` access) drives the real `main()`. What it pins:
      only the holdout settings is allowed.
   5. A transient read failure is retried, not fatal.
   6. --status works offline, and --segment runs only what it names.
+  7. The effective-sample guard skips thin elevated classes, removes their stale
+     tables, and refuses a thin LOW class outright.
 """
 
 import contextlib
@@ -246,11 +248,43 @@ def test_status_offline(tmp):
     print("  ok  --status reads progress offline")
 
 
+def test_eff_guard(tmp):
+    ds = FakeStore()
+    s, o = os.path.join(tmp, "se"), os.path.join(tmp, "oe")
+    assert run(ds, s, o)[0] == 0
+    full = set(tables(o))
+    assert any(f.endswith("_high.csv") for f in full)
+    stale = os.path.join(o, "era5_clim_b4_jja_mid.csv")
+    assert os.path.exists(stale)
+    # The fake store has ~18 high and ~54 mid columns per band per timestep against ~288
+    # low, so a threshold of 100 must drop every elevated table and keep every low one.
+    old = gen.MIN_EFF_COLUMNS
+    gen.MIN_EFF_COLUMNS = 100
+    try:
+        rc, log = run(ds, s, o)
+        assert rc == 0, log
+        left = set(tables(o))
+        assert left and all(f.endswith("_low.csv") for f in left), sorted(left)
+        assert not os.path.exists(stale) and "removed stale" in log, log
+        assert "too few independent columns" in log
+        gen.MIN_EFF_COLUMNS = 10 ** 6            # now even the low class is too thin
+        try:
+            run(ds, s, o)
+        except RuntimeError as e:
+            assert "_low" in str(e) and "sampling failure" in str(e), e
+        else:
+            raise AssertionError("a thin LOW class was not refused")
+    finally:
+        gen.MIN_EFF_COLUMNS = old
+    print(f"  ok  effective-sample guard: {len(full) - len(left)} thin elevated tables "
+          "skipped + stale files removed; thin low class refused")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="era5clim_test_")
     try:
         for t in (test_merge, test_resume, test_unsegmented_equivalence,
-                  test_config_guard, test_status_offline):
+                  test_config_guard, test_status_offline, test_eff_guard):
             t(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

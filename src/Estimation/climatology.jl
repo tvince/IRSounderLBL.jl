@@ -602,6 +602,59 @@ function _clim_sigma_vector(spec::StateVectorSpec, L::_FullLayout, r::Climatolog
 end
 
 """
+    _clim_seam(covered, C_par, rng) -> Vector{Tuple{Int,Int,Float64}}
+
+For every level of one field (full-layout index range `rng`) that the climatology does
+not cover, the triple `(k, e, ρ)`: the level, the covered level nearest to it (the class
+floor below, the 1 hPa ceiling above), and their correlation under `C_par`.
+
+This drives the mean and σ across both seams by a **single-edge regression** — the
+departure from the base profile at the edge, carried by ρ — rather than a regression on
+every covered level. Under a smooth (Matérn-5/2) kernel the multi-level weights act like
+polynomial extrapolation and can overshoot; the nearest edge cannot.
+"""
+function _clim_seam(covered::BitVector, C_par::AbstractMatrix{<:Real}, rng::AbstractVector{Int})
+    out = Tuple{Int, Int, Float64}[]
+    any(covered) || return out
+    ib, it = findfirst(covered), findlast(covered)   # surface-first: ib = floor, it = ceiling
+    for k in eachindex(covered)
+        covered[k] && continue
+        e = k < ib ? ib : it
+        push!(out, (k, e, Float64(C_par[rng[k], rng[e]])))
+    end
+    return out
+end
+
+# σ across the seams: σ² = ρ²·σ_edge² + (1−ρ²)·σ_par². Continuous at the seam — so σ_T
+# does not jump from a climatological 8 K to a parametric 2 K between adjacent levels —
+# and relaxing to the parametric value as the correlation with the edge decays.
+function _clim_seam_sigma!(σ::Vector{Float64}, spec::StateVectorSpec, L::_FullLayout,
+                           covered::BitVector, C_par::AbstractMatrix{<:Real})
+    ranges = UnitRange{Int}[]
+    spec.include_temperature && push!(ranges, L.temp_range)
+    for (sp, rng) in L.vmr_ranges
+        sp in CLIM_FIELDS && push!(ranges, rng)
+    end
+    for rng in ranges, (k, e, ρ) in _clim_seam(covered, C_par, rng)
+        σ[rng[k]] = sqrt(ρ^2 * σ[rng[e]]^2 + (1 - ρ^2) * σ[rng[k]]^2)
+    end
+    return σ
+end
+
+# Mean across the seams: base + ρ·(σ_par[k]/σ_par[e])·(clim[e] − base[e]). Below a class
+# floor this keeps the BASE profile's lapse rate but moves it onto the climatology,
+# instead of leaving the base profile's absolute values glued under a climatological
+# column (a 1013→904 hPa drop of 11 K, superadiabatic, on AFGL tropical under b3_jja_low).
+function _clim_seam_mean!(v::Vector{Float64}, ref::Vector{Float64}, covered::BitVector,
+                          C_par::AbstractMatrix{<:Real}, σ_par::Vector{Float64},
+                          rng::AbstractVector{Int})
+    for (k, e, ρ) in _clim_seam(covered, C_par, rng)
+        v[k] = ref[k] + ρ * (σ_par[rng[k]] / σ_par[rng[e]]) * (v[e] - ref[e])
+    end
+    return v
+end
+
+"""
     climatology_prior(spec, base_prof, regime;   α=0.25, σ_source=:climatology, ...)
     climatology_prior(spec, base_prof, lat_deg, month; ...)
     climatology_prior(spec, base_prof, band, season; ...)
@@ -640,11 +693,19 @@ block is one of the reasons this prior exists.
   used for the parametric σ and for `C_par`. There is no `σ_col`: reduced blocks are
   projected from the profile prior rather than given a variance of their own.
 
-!!! note "Marine and lowland bias"
-    The tables exclude profiles with surface pressure below 1000 hPa, so ERA5's
-    below-ground extrapolation never enters the statistics. The prior is therefore
-    biased toward marine and lowland scenes — reasonable for IASI, a real limitation
-    over high terrain. See `data/climatology/SOURCE.md`.
+# Outside the tables' coverage
+Levels below the class floor (950, 800 or 500 hPa) and above ERA5's 1 hPa ceiling are
+stitched on by single-edge regression from the nearest covered level, with ρ from
+`C_par`: the mean is `base + ρ·(σ_par ratio)·(climatology − base at the edge)` and the
+variance `ρ²·σ_edge² + (1−ρ²)·σ_par²`. So both are continuous across each seam, the base
+profile's own shape is kept below the floor, and far from the seam everything relaxes to
+the base profile and the parametric σ.
+
+!!! note "Surface classes"
+    Each table carries only levels above its class's pressure floor, so ERA5's
+    below-ground extrapolation never enters the statistics. The class is picked from
+    `maximum(base_prof.pressure)` in the `lat, month` method. See
+    `data/climatology/SOURCE.md`.
 """
 function climatology_prior(spec::StateVectorSpec, base_prof::AtmosphericProfile,
                            r::ClimatologyRegime;
@@ -680,6 +741,7 @@ function climatology_prior(spec::StateVectorSpec, base_prof::AtmosphericProfile,
              _clim_empirical_corr(spec, L, r, Wc, count(covered)), C_par, ic, ir) .+
          α .* C_par
     σ  = _clim_sigma_vector(spec, L, r, Wc, covered, σ_source, σ_par)
+    σ_source === :climatology && _clim_seam_sigma!(σ, spec, L, covered, C_par)
 
     M  = _reduction_operator(spec, L)
     Sa = Symmetric(M * (Diagonal(σ) * C * Diagonal(σ)) * M')
@@ -692,16 +754,20 @@ function climatology_prior(spec::StateVectorSpec, base_prof::AtmosphericProfile,
     xa = zeros(Float64, spec.n)
     if spec.include_temperature
         T = collect(Float64, base_prof.temperature)
+        Tref = copy(T)
         T[covered] .= Wc * r.mean_T
+        _clim_seam_mean!(T, Tref, covered, C_par, σ_par, L.temp_range)
         xa[spec.temp_range] .= T
     end
-    for b in spec.vmr_blocks
+    for (ib, b) in enumerate(spec.vmr_blocks)
         haskey(base_prof.vmr, b.species) ||
             error("base_prof is missing retrieved species $(SPECIES_NAME[b.species])")
         lnref = log.(max.(collect(Float64, base_prof.vmr[b.species]), _VMR_FLOOR))
         lnv   = copy(lnref)
         b.species === H2O && (lnv[covered] .= Wc * r.mean_lnH2O)
         b.species === O3  && (lnv[covered] .= Wc * r.mean_lnO3)
+        b.species in CLIM_FIELDS &&
+            _clim_seam_mean!(lnv, lnref, covered, C_par, σ_par, L.vmr_ranges[ib].second)
         if b.basis === nothing
             xa[b.range] .= spec.log_vmr ? lnv : exp.(lnv)
         else

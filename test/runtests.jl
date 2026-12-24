@@ -2207,10 +2207,23 @@ using Aqua
         @test issorted(ic)
 
         xam, Sam = IRSounderLBL.climatology_prior(specm, profm, rm2; α = 0.25, σ_T = 2.0)
-        unc = Lm.temp_range[.!cov]
-        @test all(isapprox.(sqrt.(diag(Matrix(Sam))[unc]), 2.0))   # parametric σ above the ceiling
-        @test xam[specm.temp_range][.!cov] ≈ Tm[.!cov]             # base_prof, not a clamped ERA5 value
         @test isposdef(Sam) && isposdef(Symmetric(Matrix(inv(Sam))))
+        # Above the ceiling, mean and σ come by single-edge regression from the last
+        # covered level, ρ from the parametric correlation (specm is full-profile, so
+        # build_sa at unit σ IS the internal C_par):
+        #   x[k] = base[k] + ρ·(x[e] − base[e]),   σ[k]² = ρ²·σ[e]² + (1−ρ²)·σ_par²
+        # Before this rule the uncovered levels kept base_prof and σ_par verbatim, which
+        # put a 10 K step at 1 hPa and an 11 K/km superadiabatic layer under 950 hPa.
+        Cpm = Matrix(build_sa(specm, profm; σ_T = 1.0, σ_vmr = 1.0, σ_tsfc = 1.0, σ_emis = 1.0))
+        σm, Txm, trm, em = sqrt.(diag(Matrix(Sam))), xam[specm.temp_range], Lm.temp_range, findlast(cov)
+        ρm = [Cpm[trm[k], trm[em]] for k in (em + 1):12]
+        @test all(0 .< ρm .< 1) && issorted(ρm; rev = true)          # decays away from the seam
+        for (j, k) in enumerate((em + 1):12)
+            @test Txm[k] ≈ Tm[k] + ρm[j] * (Txm[em] - Tm[em])
+            @test σm[trm[k]] ≈ sqrt(ρm[j]^2 * σm[trm[em]]^2 + (1 - ρm[j]^2) * 2.0^2)
+        end
+        @test abs(Txm[em] - Tm[em]) > 1                               # a real anomaly to carry
+        @test abs(σm[trm[em + 1]] - σm[trm[em]]) < abs(2.0 - σm[trm[em]])  # σ continuous at the seam
 
         # ── The class pressure floor ──────────────────────────────────────
         # An elevated regime starts at its class floor, so on a sea-level grid the
@@ -2230,9 +2243,23 @@ using Aqua
         @test all(pe[.!cove] .> 800.0) || any(pe[.!cove] .< 1.0)
         xae, Sae = IRSounderLBL.climatology_prior(spece, profe, rmid; α = 0.25, σ_T = 2.0)
         @test isposdef(Sae) && isposdef(Symmetric(Matrix(inv(Sae))))
-        below = Le.temp_range[pe .> 800.0]
-        @test all(isapprox.(sqrt.(diag(Matrix(Sae))[below]), 2.0))   # parametric below the floor
-        @test xae[spece.temp_range][pe .> 800.0] ≈ Te[pe .> 800.0]
+        # Below the floor: the same single-edge rule from the first covered level, so the
+        # BASE profile's lapse rate is kept while its level moves onto the climatology.
+        Cpe = Matrix(build_sa(spece, profe; σ_T = 1.0, σ_vmr = 1.0, σ_tsfc = 1.0))
+        σe, Txe, tre, ee = sqrt.(diag(Matrix(Sae))), xae[spece.temp_range], Le.temp_range, findfirst(cove)
+        @test ee > 1
+        for k in 1:(ee - 1)
+            ρ = Cpe[tre[k], tre[ee]]
+            @test 0 < ρ < 1
+            @test Txe[k] ≈ Te[k] + ρ * (Txe[ee] - Te[ee])
+            @test σe[tre[k]] ≈ sqrt(ρ^2 * σe[tre[ee]]^2 + (1 - ρ^2) * 2.0^2)
+            # the layer from k to the edge keeps (almost) the base lapse, not a cliff
+            @test abs((Txe[k] - Txe[ee]) - (Te[k] - Te[ee])) <= (1 - ρ) * abs(Txe[ee] - Te[ee]) + 1e-9
+        end
+        # H2O follows the same rule in log space.
+        rHe = Le.vmr_ranges[1].second
+        lnb = log.(fill(1e-3, 14)); lnx = xae[spece.vmr_ranges[1].second]
+        @test lnx[1] ≈ lnb[1] + Cpe[rHe[1], rHe[ee]] * (lnx[ee] - lnb[ee])
 
         # The seam stays correlated instead of being decorrelated by an identity pad.
         k = findlast(cov)

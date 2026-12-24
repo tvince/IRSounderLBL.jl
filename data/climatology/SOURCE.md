@@ -9,8 +9,8 @@ correlation in log-pressure with a scalar σ per field and **no cross-field cova
 These tables supply what that construction cannot: temperature variance that varies with
 height, and the T–H₂O correlation.
 
-Up to 72 files, `era5_clim_b<1..6>_<djf|mam|jja|son>_<low|mid|high>.csv`, 19–45 kB each
-(~2.3 MB total). They **ship with the package** — no download, no account, no API key.
+68 of a possible 72 files, `era5_clim_b<1..6>_<djf|mam|jja|son>_<low|mid|high>.csv`,
+19–45 kB each (~2.3 MB total). They **ship with the package** — no download, no account, no API key.
 
 ## Files
 
@@ -48,13 +48,24 @@ filled by ERA5's below-ground extrapolation, and — unlike a global surface-pre
 no weather is excluded to achieve that. Columns below 500 hPa (Himalayan and Andean
 summits) are dropped; nothing in the IASI workflow sounds them.
 
-An elevated class is **legitimately absent** where a band has no such terrain: band 2 is
-almost all ocean, so `b2_*_mid` and `b2_*_high` are not written. `climatology_regime`
-falls back to a coarser class, which is always safe — a coarser class has a *lower*
-floor, so its grid is a subset of the finer one's. A table is also withheld when its
-sample is under `3 ×` its own dimension; at `n/dim` near 1 the sample correlation is full
-rank on paper and numerically singular in fact (measured: λ_min between 4.8e-07 and
-−3.0e-15 below `n/dim` 1.5, against ≥ 1.1e-04 above it).
+An elevated table is **withheld** when its sample cannot support a covariance, and
+`climatology_regime` then falls back to a coarser class, which is always safe — a coarser
+class has a *lower* floor, so its grid is a subset of the finer one's. Two guards:
+
+- **Profile count** under `3 ×` the table's dimension. At `n/dim` near 1 the sample
+  correlation is full rank on paper and numerically singular in fact (measured: λ_min
+  between 4.8e-07 and −3.0e-15 below `n/dim` 1.5, against ≥ 1.1e-04 above it).
+- **Effective sample** — independent grid columns, `n_eff = n / n_time` — under 10, or a
+  Ledoit-Wolf shrinkage `alpha_lw` above 0.5. The profile count alone overstates
+  independence: band 2 is almost all ocean, and `b2_*_high` held 540 profiles (clearing
+  `3 × 67 = 201`) from just **three** columns seen 180 times, with `alpha_lw = 1.0` —
+  "discard the sample correlation entirely". Those four tables are withheld and fall
+  back to `b2_*_mid`.
+
+Some written tables are still thin — `b3_*_high` and `b4_*_high` rest on 22–27 columns,
+`b2_*_mid` on about 30, fewer than their 67 or 88 state elements — and carry `alpha_lw`
+of 0.16–0.47. They passed every physical check and are shipped, but their headers record
+`n_eff` and `alpha_lw`; prefer a larger `α` for them.
 
 Seasons are by **calendar month in both hemispheres**, never flipped. The latitude band
 already carries the hemisphere, so southern summer is `(band ≤ 3, :djf)`. Flipping would
