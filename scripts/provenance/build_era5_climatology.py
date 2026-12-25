@@ -28,6 +28,7 @@ split or interrupted: segments are merged in a fixed order at the end.
     python3 scripts/provenance/build_era5_climatology.py --dry-run      # plan, no reads
     python3 scripts/provenance/build_era5_climatology.py --segment 1    # one segment
     python3 scripts/provenance/build_era5_climatology.py --status       # offline progress
+    python3 scripts/provenance/build_era5_climatology.py --export-holdout  # ~23 GB, moments only
     python3 scripts/provenance/build_era5_climatology.py                # everything left
 
 Levels are NOT regridded here. ERA5's own 37 pressure levels are shipped as-is, because
@@ -588,6 +589,10 @@ def _holdout_path(state_dir):
     return os.path.join(state_dir, "holdout.npz")
 
 
+def _moments_path(state_dir, ti):
+    return os.path.join(state_dir, "holdout_moments", f"t{int(ti):07d}.npz")
+
+
 def check_manifest(state_dir, cfg):
     """Create the manifest, or refuse to mix sums from a different configuration."""
     os.makedirs(state_dir, exist_ok=True)
@@ -765,6 +770,9 @@ def print_status(state_dir):
     if h_idx:
         print(f"  holdout   : {h_done:3d}/{len(h_idx):3d}  (runs after all segments)")
         left += len(h_idx) - h_done
+        m_done = sum(os.path.exists(_moments_path(state_dir, t)) for t in h_idx)
+        if m_done:                 # optional extra pass, so not counted as remaining
+            print(f"  moments   : {m_done:3d}/{len(h_idx):3d}  (--export-holdout)")
     print(f"  remaining : {left} reads, ~{left * GB_PER_READ:.0f} GB")
 
 
@@ -815,9 +823,15 @@ def main(argv=None, ds=None, sleep=time.sleep):
     p.add_argument("--skip-holdout", action="store_true",
                    help="do not read the held-out years; tables then ship without the "
                         "prior-consistency statistic")
+    p.add_argument("--export-holdout", action="store_true",
+                   help="read the held-out years and save their per-timestep, per-regime "
+                        "second moments to --state-dir/holdout_moments, then stop. Those "
+                        "score ANY Gaussian prior offline; tables are not touched")
     p.add_argument("--dry-run", action="store_true",
                    help="open the store, report the plan, read and write nothing")
     args = p.parse_args(argv)
+    if args.export_holdout and (args.skip_holdout or args.segment):
+        p.error("--export-holdout cannot be combined with --skip-holdout or --segment")
     if args.skip_holdout:
         args.holdout_years = None
 
@@ -854,6 +868,9 @@ def main(argv=None, ds=None, sleep=time.sleep):
     check_manifest(args.state_dir, _config(args, plan))
     print(f"  checkpoints: {args.state_dir}")
     try:
+        if args.export_holdout:
+            export_holdout(ds, plan, args, sleep)
+            return 0
         for k in (args.segment or range(1, plan.n_seg + 1)):
             run_segment(k, ds, plan, args, sleep)
         if args.segment:
@@ -1045,6 +1062,57 @@ def run_holdout(ds, plan, args, fin, acc, sleep=time.sleep):
             print(f"  [holdout {len(done)}/{len(plan.h_idx)}]  "
                   f"(~{_fmt_eta(rate * (len(remaining) - j))} left)", flush=True)
     return hold
+
+
+def export_holdout(ds, plan, args, sleep=time.sleep):
+    """Save the held-out years' sums, one Accumulator per regime per timestep.
+
+    holdout.npz holds scores against the priors as they were when it was written, so it
+    cannot answer "and at another alpha, or kernel?". The Gaussian score of ANY (xa, Sa)
+    depends on the sample only through n, mean and scatter, so these sums answer that
+    exactly, over every column, without another ~23 GB read. Kept per timestep because
+    columns within one global field are not independent: timesteps are the resampling unit
+    for error bars. What is lost is anything beyond second moments (e.g. d2 tails).
+
+    Independent of the training sums. One file per timestep, written atomically, so the
+    set of files present IS the checkpoint. Load with `load_holdout_moments`."""
+    os.makedirs(os.path.dirname(_moments_path(args.state_dir, 0)), exist_ok=True)
+    todo = [int(t) for t in plan.h_idx]
+    remaining = [t for t in todo if not os.path.exists(_moments_path(args.state_dir, t))]
+    print(f"exporting holdout moments: {len(todo) - len(remaining)}/{len(todo)} done, "
+          f"{len(remaining)} to read (~{len(remaining) * GB_PER_READ:.0f} GB)", flush=True)
+    t0 = time.monotonic()
+    for j, ti in enumerate(remaining, 1):
+        season = plan.season(ti)
+        arrays = {"state_version": np.int64(STATE_VERSION), "t_idx": np.int64(ti),
+                  "levels": np.asarray(plan.levels, dtype=np.float64)}
+        for bi, cname, V, vh, vo in regime_samples(read_fields(ds, ti, plan, args, sleep),
+                                                   plan, args):
+            if V.shape[0]:
+                a = Accumulator(*plan.dims(cname))
+                a.add(V, vh, vo)
+                a.n_time = 1
+                arrays.update(a.to_arrays(regime_name((bi, season, cname))))
+        _atomic_savez(_moments_path(args.state_dir, ti), arrays)
+        if j % 5 == 0 or j == len(remaining):
+            rate = (time.monotonic() - t0) / j
+            print(f"  [moments {len(todo) - len(remaining) + j}/{len(todo)}]  "
+                  f"(~{_fmt_eta(rate * (len(remaining) - j))} left)", flush=True)
+
+
+def load_holdout_moments(state_dir, t_idx):
+    """{regime name: [Accumulator, ...]}, one per timestep that has columns there."""
+    out = {}
+    for ti in t_idx:
+        with np.load(_moments_path(state_dir, ti)) as z:
+            if int(z["state_version"]) != STATE_VERSION:
+                raise SystemExit(f"error: holdout moments for timestep {ti} are from an "
+                                 "incompatible version of this script")
+            for name in sorted(k[:-3] for k in z.files if k.endswith("/s2")):
+                dim = z[f"{name}/s2"].shape[0]
+                out.setdefault(name, []).append(
+                    Accumulator.from_arrays(z, name, dim, (dim - 1) // 3))
+    return out
 
 
 if __name__ == "__main__":

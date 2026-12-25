@@ -17,6 +17,8 @@ same xarray `.isel(...).values` access) drives the real `main()`. What it pins:
   6. --status works offline, and --segment runs only what it names.
   7. The effective-sample guard skips thin elevated classes, removes their stale
      tables, and refuses a thin LOW class outright.
+  8. --export-holdout, interrupted and resumed, saves moments from which the holdout
+     pass's own scores are recovered, and leaves the tables alone.
 """
 
 import contextlib
@@ -280,11 +282,63 @@ def test_eff_guard(tmp):
           "skipped + stale files removed; thin low class refused")
 
 
+def test_export_holdout(tmp):
+    ds = FakeStore()
+    s, o = os.path.join(tmp, "sx"), os.path.join(tmp, "ox")
+    assert run(ds, s, o)[0] == 0
+    before = tables(o)
+    ds.interrupt_after = ds.reads + 7 * 5 + 2       # inside the 8th export read
+    rc, log = run(ds, s, o, "--export-holdout")
+    assert rc == 130, log
+    assert len(os.listdir(os.path.join(s, "holdout_moments"))) == 7
+    r0 = ds.reads
+    rc, log = run(ds, s, o, "--export-holdout")
+    assert rc == 0 and ds.reads - r0 == (24 - 7) * 5, (ds.reads - r0, log)
+    assert tables(o) == before
+    r0 = ds.reads
+    assert run(ds, s, o, "--export-holdout")[0] == 0 and ds.reads == r0
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert gen.main(["--status", "--state-dir", s]) == 0
+    assert "moments   :  24/ 24" in buf.getvalue(), buf.getvalue()
+
+    # Rebuild each prior from the training segments, then d2 from the moments alone.
+    train = {}
+    for k in range(1, 5):
+        with np.load(gen._segment_path(s, k)) as z:
+            for name in {f.split("/")[0] for f in z.files if f.endswith("/s2")}:
+                dim = z[f"{name}/s2"].shape[0]
+                a = gen.Accumulator.from_arrays(z, name, dim, (dim - 1) // 3)
+                train[name].merge(a) if name in train else train.update({name: a})
+    with np.load(gen._holdout_path(s)) as z:
+        ref = {name: (int(z[f"{name}/n"]), float(z[f"{name}/d2"]), float(z[f"{name}/d2_par"]))
+               for name in {f.split("/")[0] for f in z.files if f.endswith("/d2")}}
+        h_idx = [int(t) for t in z["h_idx"]]
+    moments = gen.load_holdout_moments(s, h_idx)
+    assert ref
+    for name, (n, d2, d2_par) in ref.items():
+        mean, sd, corr, _, _ = train[name].finish()
+        n_lev = (len(mean) - 1) // 3
+        levels = np.sort(ERA5_LEVELS)[::-1][-n_lev:]
+        M = np.zeros((len(mean), len(mean)))
+        for a in moments[name]:                     # scatter about the TRAINING mean
+            d = a.shift - mean
+            M += a.s2 + np.outer(a.s1, d) + np.outer(d, a.s1) + a.n * np.outer(d, d)
+        assert sum(a.n for a in moments[name]) == n
+        for Sa, want in ((corr * np.outer(sd, sd), d2), (gen.matern_prior(levels), d2_par)):
+            got = np.trace(np.linalg.solve(Sa, M))
+            assert abs(got / want - 1) < 1e-6, (name, got, want)
+    print(f"  ok  exported moments reproduce the holdout d2 of both priors in "
+          f"{len(ref)} regimes")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="era5clim_test_")
     try:
         for t in (test_merge, test_resume, test_unsegmented_equivalence,
-                  test_config_guard, test_status_offline, test_eff_guard):
+                  test_config_guard, test_status_offline, test_eff_guard,
+                  test_export_holdout):
             t(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
