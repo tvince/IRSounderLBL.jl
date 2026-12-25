@@ -655,7 +655,7 @@ function _clim_seam_mean!(v::Vector{Float64}, ref::Vector{Float64}, covered::Bit
 end
 
 """
-    climatology_prior(spec, base_prof, regime;   α=0.25, σ_source=:climatology, ...)
+    climatology_prior(spec, base_prof, regime;   α=0.02, σ_source=:climatology, ...)
     climatology_prior(spec, base_prof, lat_deg, month; ...)
     climatology_prior(spec, base_prof, band, season; ...)
 
@@ -686,7 +686,12 @@ block is one of the reasons this prior exists.
 
 # Arguments
 - `α`          : correlation shrinkage toward the parametric kernel, in `(0, 1]`.
-                 Defaults to 0.25; each table also ships an advisory `alpha_lw`.
+                 Defaults to 0.02. Scored on ERA5 years the tables never saw (2021–22), the
+                 best α was between 0.001 and 0.05 in all 68 regimes, thin high-terrain ones
+                 included, and 0.25 was worse than the best in every one. Smaller values
+                 score about the same but condition `Sa` worse (cond ∝ 1/α, roughly); raise
+                 α if a much denser vertical grid makes `Sa` hard to invert. Each table also
+                 ships an advisory `alpha_lw`.
 - `σ_source`   : `:climatology` (height-dependent, the point of the exercise) or
                  `:parametric`.
 - `ε_a`        : prior emissivity, purely parametric (no climatology). Default 0.98.
@@ -713,7 +718,7 @@ the base profile and the parametric σ.
 """
 function climatology_prior(spec::StateVectorSpec, base_prof::AtmosphericProfile,
                            r::ClimatologyRegime;
-                           α::Real = 0.25, σ_source::Symbol = :climatology,
+                           α::Real = 0.02, σ_source::Symbol = :climatology,
                            σ_T = 2.0, L_T::Real = 1.0, σ_vmr = 0.5, L_vmr = 1.0,
                            σ_tsfc::Real = 2.0, σ_emis::Real = 0.02,
                            kernel::Symbol = :matern52, ε_a::Real = 0.98)

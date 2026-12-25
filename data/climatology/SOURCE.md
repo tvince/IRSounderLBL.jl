@@ -65,7 +65,11 @@ class has a *lower* floor, so its grid is a subset of the finer one's. Two guard
 Some written tables are still thin — `b3_*_high` and `b4_*_high` rest on 22–27 columns,
 `b2_*_mid` on about 30, fewer than their 67 or 88 state elements — and carry `alpha_lw`
 of 0.16–0.47. They passed every physical check and are shipped, but their headers record
-`n_eff` and `alpha_lw`; prefer a larger `α` for them.
+`n_eff` and `alpha_lw`. That advisory is more cautious than the held-out scores: on ERA5
+2021–22 these twelve tables did best at `α` = 0.001–0.02, like the well-sampled ones, so
+`climatology_prior` uses one default (0.02) throughout. Those years test new times at the
+same grid columns, not new places, so a larger `α` is still reasonable for a scene far
+from the few columns a thin table rests on.
 
 Seasons are by **calendar month in both hemispheres**, never flipped. The latitude band
 already carries the hemisphere, so southern summer is `(band ≤ 3, :djf)`. Flipping would

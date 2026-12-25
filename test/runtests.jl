@@ -2174,6 +2174,13 @@ using Aqua
         @test xa2[spec.emis_index] ≈ 0.98
 
         @test_throws ErrorException IRSounderLBL.climatology_prior(spec, prof, r; α = 0.0)
+
+        # The default α is a measured choice (held-out ERA5 years), so pin it — and check
+        # that so little shrinkage still leaves an Sa that inverts accurately.
+        _, Sd = IRSounderLBL.climatology_prior(spec, prof, r)
+        @test Matrix(Sd) == Matrix(IRSounderLBL.climatology_prior(spec, prof, r; α = 0.02)[2])
+        @test isposdef(Symmetric(Matrix(Sd)))
+        @test maximum(abs, inv(Matrix(Sd)) * Matrix(Sd) - I) < 1e-5
         @test_throws ErrorException IRSounderLBL.climatology_prior(spec, prof, r; α = 1.5)
         @test_throws ErrorException IRSounderLBL.climatology_prior(spec, prof, r; σ_source = :bogus)
 
