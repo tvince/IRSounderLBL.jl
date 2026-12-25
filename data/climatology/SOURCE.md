@@ -202,6 +202,14 @@ model wants the arithmetic `mean_H2O`. This is the same trap `interp_vmr`
   climatology; ERA5 provides no basis for ε.
 - **ERA5 ozone is weaker than its temperature and humidity**, and tropospheric O₃ is
   strongly skewed, so a Gaussian prior in log space is a stretch there.
+- **Open water in polar winter is atypical of its own table.** `b6_djf_low` pools sea ice,
+  snow-covered lowland and open sea, so `T_skin` averages 252.7 K and correlates 0.85 with
+  950 hPa temperature (about 0.6 K of air per K of skin). Over ice-free sea that link can
+  pull the lowest air too warm. In one clear IASI scene (Baffin Bay, December, 272 K sea under
+  255 K air) the retrieved temperature below 700 hPa was 4.4 K RMS from the NOAA analysis,
+  against 3.2 K with `build_sa` around the AFGL subarctic-winter profile; above 700 hPa it
+  was equal or closer. Prefer a forecast first guess with `build_sa` for the boundary layer
+  in such scenes.
 
 ## License
 

@@ -424,7 +424,8 @@ function data_status(io::IO = stdout)
     println(io, "\nBUNDLED (ships with the package, no setup)")
     for (label, rel) in ("AFGL reference atmospheres" => "afgl_us_standard_50lev.csv",
                          "MT-CKD H₂O continuum"       => joinpath("mt_ckd_h2o", "mt_ckd43_h2o_coeffs.csv"),
-                         "MT-CKD CO₂ continuum"       => joinpath("mt_ckd_co2", "mt_ckd_co2_coeffs.csv"))
+                         "MT-CKD CO₂ continuum"       => joinpath("mt_ckd_co2", "mt_ckd_co2_coeffs.csv"),
+                         "ERA5 climatology priors"    => joinpath("climatology", "era5_clim_b1_djf_low.csv"))
         found = find_data_file(rel)
         println(io, mark(!isnothing(found)), label)
         isnothing(found) &&

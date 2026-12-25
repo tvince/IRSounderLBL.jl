@@ -111,6 +111,7 @@ using Aqua
         end
         s = String(take!(io))
         @test occursin("BUNDLED", s)
+        @test occursin("✓ ERA5 climatology priors", s)
         @test occursin("AUTOMATIC DOWNLOAD", s)
         @test occursin("LINE LISTS", s)
         @test occursin("MANUAL", s)

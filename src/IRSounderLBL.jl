@@ -141,7 +141,7 @@ export optimal_estimation, RetrievalResult, exclude_channels
 # that registration makes expensive to walk back. Reach them as
 # IRSounderLBL.robust_estimation until they are tested and documented.
 export apodized_measurement_covariance, scene_nedt, scene_measurement_covariance
-export build_sa
+export build_sa, climatology_prior
 export dB_dT
 
 end # module IRSounderLBL

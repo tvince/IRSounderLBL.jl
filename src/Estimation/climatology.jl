@@ -5,16 +5,17 @@ ERA5-derived climatology priors.
 scalar σ per field, and **no cross-field covariance at all**. That is a deliberate, safe
 default, but it throws away two things the atmosphere actually gives you — temperature
 variance that is strongly height-dependent (large near the surface and the tropopause,
-small in the mid-troposphere), and the T–H₂O correlation, which is the single most useful
-piece of prior information in a band where both modulate the same channels.
+small in the mid-troposphere), and the T–H₂O correlation, which matters in a band where
+both modulate the same channels.
 
-This module supplies both from reanalysis. `data/climatology/era5_clim_b<band>_<season>.csv`
-holds, for each of 6 latitude bands × 4 calendar seasons, the mean, standard deviation and
+This module supplies both from reanalysis.
+`data/climatology/era5_clim_b<band>_<season>_<class>.csv` holds, for 6 latitude bands ×
+4 calendar seasons × 3 surface-pressure classes, the mean, standard deviation and
 **joint** correlation of
 
-    [ T(37 levels) ; ln VMR_H₂O(37) ; ln VMR_O₃(37) ; T_skin ]     — a 112-vector
+    [ T(L levels) ; ln VMR_H₂O(L) ; ln VMR_O₃(L) ; T_skin ]
 
-on ERA5's own 37 pressure levels. The tables are generated offline by
+on the ERA5 pressure levels above that class's floor (L = 35, 29 or 22). The tables are generated offline by
 `scripts/provenance/build_era5_climatology.py` and ship with the package; see
 `data/climatology/SOURCE.md` for provenance and the Copernicus attribution.
 
@@ -674,6 +675,16 @@ a single path covers every parameterization and every cross-block:
 Both operands in step 4 are correlation matrices, so `λ_min(C) ≥ α·λ_min(C_par) > 0`
 — positive-definiteness is a bound that holds by construction, not a hope. `α = 0` is
 rejected for that reason: `optimal_estimation` inverts `Sa` directly.
+
+# Example
+```julia
+prof   = afgl_atmosphere(:subarctic_winter)       # grid, and the shape above 1 hPa
+spec   = StateVectorSpec(n_levels(prof), [H2O, O3]; include_temperature = true,
+                         include_tsfc = true, include_emissivity = false)
+xa, Sa = climatology_prior(spec, prof, 70.8, 12)  # latitude (°N), month
+```
+Pass `xa` and `Sa` to [`optimal_estimation`](@ref). If the scene's surface pressure is
+known, put it in `prof`: it selects the surface class.
 
 # Relationship to `build_sa`
 At `α = 1` with `σ_source = :parametric` this reproduces `build_sa` exactly, and with
