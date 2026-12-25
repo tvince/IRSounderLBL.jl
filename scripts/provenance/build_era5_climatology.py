@@ -338,13 +338,16 @@ def select_times(ds, y0, y1, stride_days):
 
 def matern_prior(levels, sigma_T=2.0, sigma_vmr=0.5, L_T=1.0, L_vmr=1.0, sigma_tsfc=2.0,
                  jitter=1e-6):
-    """build_sa's default prior on `levels`: Matern-5/2 in log-pressure, scalar sigma per
+    """build_sa's default prior up to v0.1.1 on `levels`: Matern-5/2 in log-pressure, scalar sigma per
     field, no cross-field covariance.
 
     This duplicates `_corr(Val(:matern52), r)` and `_corr_block` from
     src/Estimation/sa_builder.jl. The duplication is deliberate - the holdout statistic
     has to be computable by the generator alone, with no Julia in the loop - but it is a
     second copy of a formula, so keep it in step with the Julia one.
+
+    build_sa's default is `:exponential` since then (see compare_sa_kernels.py). This stays
+    Matern-5/2 because it is the baseline the shipped table headers were scored against.
     """
     x = np.log(np.asarray(levels, dtype=np.float64))
     n = len(x)
@@ -367,8 +370,7 @@ def matern_prior(levels, sigma_T=2.0, sigma_vmr=0.5, L_T=1.0, L_vmr=1.0, sigma_t
     # measures the kernel's near-null space, not its physics, and scoring the
     # climatology against it would be a strawman win. build_sa exposes `jitter` for
     # exactly this; 1e-6 brings the condition number to ~2e7 and the comparison then
-    # reflects calibration. Note this is a DEPARTURE from build_sa's own default of 0 -
-    # the shipped default really is the badly conditioned one.
+    # reflects calibration. Note this is a DEPARTURE from build_sa's own default of 0.
     if jitter > 0:
         S[np.diag_indices_from(S)] *= (1.0 + jitter)
     return S

@@ -1762,8 +1762,14 @@ using Aqua
         @test_throws ErrorException build_sa(spec, base; σ_T=fill(2.0, nlev-1))
         @test_throws ErrorException build_sa(spec, base; kernel=:bogus)
 
-        # Headline smoothness property: the default kernel is continuous to 2nd order
-        # (parabolic, zero-slope top ⇒ no kink), unlike the C⁰ exponential cusp.
+        # The default kernel is pinned: the package is registered, so changing it moves
+        # every user's prior. Adjacent-level correlation is exp(−Δln p / L).
+        @test Matrix(build_sa(spec, base)) == Matrix(build_sa(spec, base; kernel=:exponential))
+        @test Matrix(build_sa(spec, base)) != Matrix(build_sa(spec, base; kernel=:matern52))
+        @test build_sa(spec, base; σ_T=1.0, L_T=1.0)[rT[1], rT[2]] ≈ p[2] / p[1]
+
+        # Smoothness: Matérn-5/2 is continuous to 2nd order (parabolic, zero-slope top
+        # ⇒ no kink), unlike the C⁰ exponential cusp.
         ε = 1e-4
         @test abs(IRSounderLBL._corr(Val(:matern52), ε) - 1.0) / ε < ε   # slope→0 (smooth)
         @test abs(IRSounderLBL._corr(Val(:sqexp),    ε) - 1.0) / ε < ε   # slope→0 (smooth)
@@ -2096,7 +2102,8 @@ using Aqua
     # whole gate runs without the ERA5 pull. The headline checks are the two α = 1
     # identities against build_sa, which hold by REUSE — C_par comes from build_sa
     # itself on a mirrored full-profile spec with unit σ — not by reimplementing
-    # the Matérn kernel and hoping the copies stay in step.
+    # the kernels and hoping the copies stay in step. The two functions' DEFAULT kernels
+    # differ (:matern52 here, :exponential in build_sa), so build_sa is told which.
     @testset "ERA5 climatology — prior assembly" begin
 
         function mkregime(p; o3_mean = nothing, ref = nothing)
@@ -2128,14 +2135,16 @@ using Aqua
         _, Sa1 = IRSounderLBL.climatology_prior(spec, prof, r; α = 1.0, σ_source = :parametric,
                                                 σ_T = 2.0, σ_vmr = 0.5, σ_tsfc = 3.0, σ_emis = 0.02)
         @test Matrix(Sa1) ≈ Matrix(build_sa(spec, prof; σ_T = 2.0, σ_vmr = 0.5,
-                                            σ_tsfc = 3.0, σ_emis = 0.02)) rtol = 1e-12
+                                            σ_tsfc = 3.0, σ_emis = 0.02,
+                                            kernel = :matern52)) rtol = 1e-12
 
         # Identity 2 — α=1 with climatology σ IS build_sa's per-level vector-σ path.
         xa2, Sa2 = IRSounderLBL.climatology_prior(spec, prof, r; α = 1.0,
                                                   σ_source = :climatology, σ_emis = 0.02)
         @test Matrix(Sa2) ≈ Matrix(build_sa(spec, prof; σ_T = r.sd_T,
                                             σ_vmr = Dict(H2O => r.sd_lnH2O, O3 => r.sd_lnO3),
-                                            σ_tsfc = r.sd_Tskin, σ_emis = 0.02)) rtol = 1e-12
+                                            σ_tsfc = r.sd_Tskin, σ_emis = 0.02,
+                                            kernel = :matern52)) rtol = 1e-12
 
         # Height-dependent σ is the practical win: climatology σ_T varies with level
         # where build_sa's scalar cannot.
@@ -2214,7 +2223,8 @@ using Aqua
         #   x[k] = base[k] + ρ·(x[e] − base[e]),   σ[k]² = ρ²·σ[e]² + (1−ρ²)·σ_par²
         # Before this rule the uncovered levels kept base_prof and σ_par verbatim, which
         # put a 10 K step at 1 hPa and an 11 K/km superadiabatic layer under 950 hPa.
-        Cpm = Matrix(build_sa(specm, profm; σ_T = 1.0, σ_vmr = 1.0, σ_tsfc = 1.0, σ_emis = 1.0))
+        Cpm = Matrix(build_sa(specm, profm; σ_T = 1.0, σ_vmr = 1.0, σ_tsfc = 1.0, σ_emis = 1.0,
+                              kernel = :matern52))
         σm, Txm, trm, em = sqrt.(diag(Matrix(Sam))), xam[specm.temp_range], Lm.temp_range, findlast(cov)
         ρm = [Cpm[trm[k], trm[em]] for k in (em + 1):12]
         @test all(0 .< ρm .< 1) && issorted(ρm; rev = true)          # decays away from the seam
@@ -2245,7 +2255,8 @@ using Aqua
         @test isposdef(Sae) && isposdef(Symmetric(Matrix(inv(Sae))))
         # Below the floor: the same single-edge rule from the first covered level, so the
         # BASE profile's lapse rate is kept while its level moves onto the climatology.
-        Cpe = Matrix(build_sa(spece, profe; σ_T = 1.0, σ_vmr = 1.0, σ_tsfc = 1.0))
+        Cpe = Matrix(build_sa(spece, profe; σ_T = 1.0, σ_vmr = 1.0, σ_tsfc = 1.0,
+                              kernel = :matern52))
         σe, Txe, tre, ee = sqrt.(diag(Matrix(Sae))), xae[spece.temp_range], Le.temp_range, findfirst(cove)
         @test ee > 1
         for k in 1:(ee - 1)

@@ -1,7 +1,7 @@
 """
 ERA5-derived climatology priors.
 
-[`build_sa`](@ref) builds `Sₐ` parametrically: a Matérn correlation in log-pressure with a
+[`build_sa`](@ref) builds `Sₐ` parametrically: a fixed correlation kernel in log-pressure with a
 scalar σ per field, and **no cross-field covariance at all**. That is a deliberate, safe
 default, but it throws away two things the atmosphere actually gives you — temperature
 variance that is strongly height-dependent (large near the surface and the tropopause,
@@ -462,7 +462,7 @@ Extend an empirical correlation defined on the index set `ic` to the full space,
 
 Padding with identity would decorrelate levels that straddle ERA5's 1 hPa ceiling — the
 0.85 hPa and 1.09 hPa temperatures correlate at ρ ≈ 0.95 physically, but identity padding
-drops them to `α·c_par` — licensing exactly the kink the Matérn kernel exists to prevent.
+drops them to `α·c_par` — licensing a kink at the seam that no real profile has.
 
 With `R = C_par[ir,ic]·C_par[ic,ic]⁻¹` and `Q = C_par[ir,ir] − R·C_par[ic,ir]`:
 
@@ -504,7 +504,7 @@ const CLIM_FIELDS = (H2O, O3)
 # The same spec with every reduced block expanded back to a full profile. This is
 # exactly the `_full_layout` ordering, so `build_sa` on it lands on the full layout
 # directly — which is what lets the α = 1 identity hold by *reuse* rather than by
-# reimplementing the Matérn kernel and hoping the two copies stay in step.
+# reimplementing the kernels and hoping the two copies stay in step.
 _mirror_full_spec(spec::StateVectorSpec) =
     StateVectorSpec(spec.n_levels, [FullProfile(b.species) for b in spec.vmr_blocks];
                     include_temperature = spec.include_temperature,
@@ -678,7 +678,8 @@ rejected for that reason: `optimal_estimation` inverts `Sa` directly.
 # Relationship to `build_sa`
 At `α = 1` with `σ_source = :parametric` this reproduces `build_sa` exactly, and with
 `σ_source = :climatology` it reproduces `build_sa`'s per-level vector-σ path — on a
-**full-profile** spec. It deliberately does *not* agree on reduced blocks: `build_sa`
+**full-profile** spec and for the same `kernel` (the defaults differ, see below). It
+deliberately does *not* agree on reduced blocks: `build_sa`
 gives them a bare diagonal `σ_col²`, an independent knob rather than the projection of
 its own profile prior, so the two differ at every α. Supplying a *correlated* reduced
 block is one of the reasons this prior exists.
@@ -690,7 +691,10 @@ block is one of the reasons this prior exists.
                  `:parametric`.
 - `ε_a`        : prior emissivity, purely parametric (no climatology). Default 0.98.
 - `σ_T`, `L_T`, `σ_vmr`, `L_vmr`, `σ_tsfc`, `σ_emis`, `kernel` — as [`build_sa`](@ref),
-  used for the parametric σ and for `C_par`. There is no `σ_col`: reduced blocks are
+  used for the parametric σ and for `C_par`. `kernel` defaults to `:matern52` here, not
+  to `build_sa`'s `:exponential`: the tables supply the correlation, so the kernel mostly
+  carries mean and σ across the coverage seams, where a smooth one leaves smaller steps
+  (largest σ_T jump at 1 hPa 1.4 K against 4.6 K). There is no `σ_col`: reduced blocks are
   projected from the profile prior rather than given a variance of their own.
 
 # Outside the tables' coverage

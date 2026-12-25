@@ -4,7 +4,7 @@ Regime-binned climatological means, standard deviations and **joint** correlatio
 `[T, ln VMR_H₂O, ln VMR_O₃, T_skin]`, consumed by `climatology_regime` and
 `climatology_prior` in `src/Estimation/climatology.jl`.
 
-`build_sa` (`src/Estimation/sa_builder.jl`) builds `Sₐ` parametrically — a Matérn
+`build_sa` (`src/Estimation/sa_builder.jl`) builds `Sₐ` parametrically — a fixed
 correlation in log-pressure with a scalar σ per field and **no cross-field covariance**.
 These tables supply what that construction cannot: temperature variance that varies with
 height, and the T–H₂O correlation.
