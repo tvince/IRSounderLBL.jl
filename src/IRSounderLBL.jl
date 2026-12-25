@@ -63,6 +63,7 @@ include("Estimation/state_vector.jl")
 include("Estimation/jacobian_fd.jl")
 include("Estimation/vmr_jacobian.jl")
 include("Estimation/sa_builder.jl")
+include("Estimation/climatology.jl")   # reuses sa_builder's correlation kernels
 include("Estimation/covariance.jl")
 include("Estimation/optimal_estimation.jl")
 include("Estimation/robust_estimation.jl")
@@ -140,7 +141,7 @@ export optimal_estimation, RetrievalResult, exclude_channels
 # that registration makes expensive to walk back. Reach them as
 # IRSounderLBL.robust_estimation until they are tested and documented.
 export apodized_measurement_covariance, scene_nedt, scene_measurement_covariance
-export build_sa
+export build_sa, climatology_prior
 export dB_dT
 
 end # module IRSounderLBL

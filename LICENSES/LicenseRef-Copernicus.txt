@@ -1,0 +1,36 @@
+LicenseRef-Copernicus
+
+Copernicus Climate Change Service (C3S) information — ECMWF Copernicus Licence.
+
+The climatology prior tables under data/climatology/ are DERIVED statistics
+(regime means, standard deviations and correlations) computed from ERA5
+reanalysis, which is distributed as Copernicus Climate Change Service
+information under the ECMWF Copernicus Licence Agreement.
+
+The licence grants a free of charge, worldwide, non-exclusive, royalty free and
+perpetual right to reproduce, distribute and communicate Copernicus products to
+the public, for any lawful purpose including commercial use. Intellectual
+property in new products created by modifying or adapting Copernicus
+information belongs to their creator, so these derived tables are
+redistributable here.
+
+Attribution is mandatory. The licence prescribes the following wording for
+modified products, reproduced verbatim in every table header and in
+data/climatology/SOURCE.md:
+
+  Contains modified Copernicus Climate Change Service information [Year]
+
+  Neither the European Commission nor ECMWF is responsible for any use that may
+  be made of the Copernicus information or data it contains.
+
+ERA5 should be cited as:
+
+  Hersbach, H., Bell, B., Berrisford, P., Hirahara, S., Horanyi, A.,
+  Munoz-Sabater, J., ... Thepaut, J-N. (2020). The ERA5 global reanalysis.
+  Quarterly Journal of the Royal Meteorological Society, 146(730), 1999-2049.
+  https://doi.org/10.1002/qj.3803
+
+This file states the terms as they apply to the derived tables shipped here; it
+is not the licence itself. The authoritative text is published by ECMWF at
+https://apps.ecmwf.int/datasets/licences/copernicus/ and the dataset licence is
+also linked from the Copernicus Climate Data Store entry for ERA5.

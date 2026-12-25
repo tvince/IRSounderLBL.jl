@@ -111,6 +111,7 @@ using Aqua
         end
         s = String(take!(io))
         @test occursin("BUNDLED", s)
+        @test occursin("✓ ERA5 climatology priors", s)
         @test occursin("AUTOMATIC DOWNLOAD", s)
         @test occursin("LINE LISTS", s)
         @test occursin("MANUAL", s)
@@ -1762,8 +1763,14 @@ using Aqua
         @test_throws ErrorException build_sa(spec, base; σ_T=fill(2.0, nlev-1))
         @test_throws ErrorException build_sa(spec, base; kernel=:bogus)
 
-        # Headline smoothness property: the default kernel is continuous to 2nd order
-        # (parabolic, zero-slope top ⇒ no kink), unlike the C⁰ exponential cusp.
+        # The default kernel is pinned: the package is registered, so changing it moves
+        # every user's prior. Adjacent-level correlation is exp(−Δln p / L).
+        @test Matrix(build_sa(spec, base)) == Matrix(build_sa(spec, base; kernel=:exponential))
+        @test Matrix(build_sa(spec, base)) != Matrix(build_sa(spec, base; kernel=:matern52))
+        @test build_sa(spec, base; σ_T=1.0, L_T=1.0)[rT[1], rT[2]] ≈ p[2] / p[1]
+
+        # Smoothness: Matérn-5/2 is continuous to 2nd order (parabolic, zero-slope top
+        # ⇒ no kink), unlike the C⁰ exponential cusp.
         ε = 1e-4
         @test abs(IRSounderLBL._corr(Val(:matern52), ε) - 1.0) / ε < ε   # slope→0 (smooth)
         @test abs(IRSounderLBL._corr(Val(:sqexp),    ε) - 1.0) / ε < ε   # slope→0 (smooth)
@@ -1776,6 +1783,507 @@ using Aqua
 
         # build_sa output drives optimal_estimation (shape/posdef compatible).
         @test isposdef(Symmetric(Matrix(inv(Sa))))
+    end
+
+    # ── ERA5 climatology prior: table loader ──────────────────────────────
+    #
+    # The 24 shipped tables are generated offline from a ~330 GB ERA5 pull, so the
+    # parser is exercised here against a synthetic table written in exactly the
+    # format scripts/provenance/build_era5_climatology.py emits. That keeps the
+    # suite data-free while still pinning the real layout: a format change in the
+    # generator that the loader does not follow fails here.
+    @testset "ERA5 climatology — table loader" begin
+
+        # A physically-shaped joint correlation that is PSD by construction:
+        # kron(F₃, K) for a PD field-correlation F₃ and an exponential-in-log-p
+        # level kernel K, then T_skin appended as a*T(surface) + noise (PSD for
+        # any |a| < 1). Adjacent levels land at ρ ≈ 0.996, the stiffness that
+        # made the original 1e-4 correlation quantization write out a table whose
+        # round-trip was no longer positive-definite.
+        function clim_fixture_parts(n_lev = 6)
+            p  = collect(range(950.0, 1.0; length = n_lev))   # :low class floor
+            x  = log.(p)
+            K  = [exp(-abs(x[i] - x[j]) / 50.0) for i in 1:n_lev, j in 1:n_lev]
+            F3 = [1.0 0.55 -0.25; 0.55 1.0 -0.15; -0.25 -0.15 1.0]
+            M  = kron(F3, K)
+            a  = 0.9
+            c  = a .* M[:, 1]
+            C  = [M c; c' 1.0]
+            return p, C
+        end
+
+        # Byte-for-byte the generator's layout: `#` header, [LEVELS]/[SCALARS]/[CORR],
+        # lower-triangle correlation as integers scaled by 1e6.
+        function clim_fixture_text(; n_lev = 6)
+            p, C = clim_fixture_parts(n_lev)
+            dim  = 3 * n_lev + 1
+            io   = IOBuffer()
+            println(io, "# IRSounderLBL ERA5 climatology regime table - format v2")
+            println(io, "# generated: 2026-09-13  by scripts/provenance/build_era5_climatology.py")
+            println(io, "# source: gs://gcp-public-data-arco-era5/ar/1959-2023_01_10-full_37-1h-0p25deg-chunk-1.zarr")
+            println(io, "# period: 1991-01-01..2020-12-31  n_time: 720  n_profiles: 12345  n_eff: 617")
+            println(io, "# lat_band: 4  lat_range_deg: 0.0,30.0  season: jja  months: 6,7,8")
+            println(io, "# surface_class: low  p_sfc_lo: 950  p_sfc_hi: inf  " *
+                        "pressure_floor_hPa: 950  n_levels: $n_lev")
+            println(io, "# lat_stride: 8  lon_stride: 8  min_surface_pressure_hPa: 1000.0")
+            println(io, "# alpha_lw: 0.2500  eigmin_corr: 1.234e-06  corr_scale: 1e+06")
+            println(io, "# eigvals_top10: 9.1234,4.5678,2.3456,1.2345,0.9876,0.5432,0.3210,0.2109,0.1098,0.0987")
+            println(io, "# Contains modified Copernicus Climate Change Service information 2026.")
+            println(io, "# Neither the European Commission nor ECMWF is responsible for any use that")
+            println(io, "# may be made of the Copernicus information or data it contains.")
+            println(io, "[LEVELS]")
+            println(io, "p_hPa,mean_T,sd_T,mean_lnH2O,sd_lnH2O,mean_lnO3,sd_lnO3,mean_H2O,mean_O3")
+            for k in 1:n_lev
+                mT   = 288.0 - 60.0 * (k - 1) / max(n_lev - 1, 1)
+                sT   = 1.5 + 0.5 * k
+                mlnq = log(1.0e-2) - 1.2 * (k - 1)
+                mlno = log(1.0e-7) + 0.9 * (k - 1)
+                println(io, join((
+                    string(round(p[k]; digits = 4)),
+                    string(round(mT; digits = 4)),   string(round(sT; digits = 4)),
+                    string(round(mlnq; digits = 6)), "0.500000",
+                    string(round(mlno; digits = 6)), "0.300000",
+                    string(exp(mlnq)), string(exp(mlno))), ","))
+            end
+            println(io, "[SCALARS]")
+            println(io, "name,mean,sd")
+            println(io, "T_skin,290.5000,2.7500")
+            println(io, "[CORR]")
+            println(io, "# lower triangle, row-major, of the joint correlation, scaled by 1e+06")
+            println(io, "# block order: T($n_lev), lnH2O($n_lev), lnO3($n_lev), T_skin(1)")
+            for i in 1:dim
+                println(io, join((string(round(Int, 1.0e6 * C[i, j])) for j in 1:i), ","))
+            end
+            return String(take!(io))
+        end
+
+        function write_fixture(dir, txt; name = "clim.csv")
+            path = joinpath(dir, name)
+            write(path, txt)
+            return path
+        end
+
+        dir = mktempdir()
+        txt = clim_fixture_text()
+        r   = IRSounderLBL._read_climatology(write_fixture(dir, txt))
+        p_ref, C_ref = clim_fixture_parts()
+
+        # Provenance survives the header, including a value that itself contains ':'.
+        @test r.lat_band == 4
+        @test r.season == :jja
+        @test r.lat_range == (0.0, 30.0)
+        @test r.surface_class == :low
+        @test r.p_sfc_range[1] == 950.0
+        @test r.period == "1991-01-01..2020-12-31"
+        @test r.n_profiles == 12345
+        @test r.n_eff == 617
+        @test r.alpha_lw ≈ 0.25
+        @test r.generated == "2026-09-13"
+        @test occursin("gcp-public-data-arco-era5", r.source)   # _header_field, not _header_token
+        @test occursin("Copernicus", txt)                       # mandatory attribution travels with the data
+
+        # Level block: surface-first, descending pressure, all eight columns.
+        @test IRSounderLBL.n_levels(r) == 6
+        @test r.pressure ≈ p_ref
+        @test issorted(r.pressure; rev = true)
+        @test r.mean_T[1] ≈ 288.0 && r.mean_T[end] ≈ 228.0
+        # A class may not carry a level below its own floor: that level is underground
+        # for some column that contributed to the table.
+        @test maximum(r.pressure) <= r.p_sfc_range[1]
+        @test r.sd_T[1] ≈ 2.0
+        @test all(r.sd_lnH2O .≈ 0.5) && all(r.sd_lnO3 .≈ 0.3)
+        @test r.mean_Tskin ≈ 290.5 && r.sd_Tskin ≈ 2.75
+
+        # The two gas means are NOT interchangeable: mean_H2O is arithmetic, and
+        # exp(mean_lnH2O) is the geometric mean, which is the smaller of the two
+        # whenever the distribution has any spread (the 12%-dry trap).
+        @test r.mean_H2O[1] ≈ exp(r.mean_lnH2O[1]) rtol = 1e-5
+        @test all(r.mean_H2O .> 0) && all(r.mean_O3 .> 0)
+
+        # Correlation round-trips through 1e6 integer quantization, stays symmetric
+        # with a unit diagonal, and comes back positive-definite — the failure this
+        # storage scale exists to prevent is inv(Sa) throwing inside optimal_estimation.
+        Cr = Matrix(r.corr)
+        @test size(Cr) == (19, 19)
+        @test issymmetric(Cr)
+        @test all(i -> Cr[i, i] == 1.0, 1:19)
+        @test maximum(abs.(Cr .- C_ref)) < 1e-5
+        @test eigmin(Symmetric(Cr)) > 0
+        @test isposdef(Symmetric(Matrix(inv(Symmetric(Cr)))))
+
+        # The scientific point of a joint table: cross-field blocks are non-zero.
+        @test Cr[1, 7] > 0.5        # T(sfc) – lnH2O(sfc), positive
+        @test Cr[1, 19] ≈ 0.9 atol = 1e-5   # T(sfc) – T_skin
+
+        # Corrupt tables must be caught at parse, not surface later as a strange Sa.
+        mangle(f) = write_fixture(dir, join(f(split(txt, '\n')), '\n'); name = "bad.csv")
+        badparse(f) = @test_throws ErrorException IRSounderLBL._read_climatology(mangle(f))
+
+        badparse(L -> replace.(L, "season: jja" => "season: winter"))
+        badparse(L -> replace.(L, "surface_class: low" => "surface_class: sealevel"))
+        badparse(L -> replace.(L, "p_sfc_lo: 950" => "p_sfc_lo: 800"))   # floor below a level
+        badparse(L -> replace.(L, "T_skin," => "T_surf,"))
+        badparse(L -> [occursin(r"^950\.0", l) ? join(split(l, ',')[1:8], ',') : l for l in L])
+        badparse(L -> filter(l -> !occursin(r"^\d+\.\d+,2", l), L))          # no [LEVELS] rows
+        badparse(L -> L[1:(end - 2)])                                        # [CORR] short one row
+        badparse(L -> [l == last(filter(!isempty, L)) ? "1000000,0" : l for l in L])  # bad row length
+
+        # Quantization repair, and its limit. Adjacent atmospheric levels correlate
+        # at ρ > 0.99, so a rounded table can land microscopically negative and must
+        # be projected back; anything larger is a corrupt file, not rounding.
+        Cq = [1.0 1.00005; 1.00005 1.0]                 # λ_min = -5e-5, inside tolerance
+        IRSounderLBL._psd_project!(Cq, "fixture")
+        @test eigmin(Symmetric(Cq)) > -1e-12
+        @test Cq[1, 1] == 1.0 && Cq[2, 2] == 1.0
+        @test_throws ErrorException IRSounderLBL._psd_project!([1.0 1.79; 1.79 1.0], "fixture")
+        Cok = [1.0 0.5; 0.5 1.0]                        # already PSD ⇒ untouched
+        @test IRSounderLBL._psd_project!(copy(Cok), "fixture") == Cok
+
+        # Regime lookup. Seasons are calendar, never hemisphere-flipped: southern
+        # summer is (band ≤ 3, :djf), and a 45°S January must not come back :jja.
+        @test IRSounderLBL._lat_band(-90.0) == 1
+        @test IRSounderLBL._lat_band(-60.0) == 2
+        @test IRSounderLBL._lat_band(-45.0) == 2
+        @test IRSounderLBL._lat_band(-0.001) == 3
+        @test IRSounderLBL._lat_band(0.0) == 4
+        @test IRSounderLBL._lat_band(89.9) == 6
+        @test IRSounderLBL._lat_band(90.0) == 6
+        @test_throws ErrorException IRSounderLBL._lat_band(-90.1)
+        @test_throws ErrorException IRSounderLBL._lat_band(91.0)
+        @test IRSounderLBL._season_of_month(1) == :djf
+        @test IRSounderLBL._season_of_month(12) == :djf
+        @test IRSounderLBL._season_of_month(7) == :jja
+        @test_throws ErrorException IRSounderLBL._season_of_month(0)
+        @test_throws ErrorException IRSounderLBL._season_of_month(13)
+        @test_throws ErrorException IRSounderLBL.climatology_regime(0, :djf)
+        @test_throws ErrorException IRSounderLBL.climatology_regime(7, :djf)
+        @test_throws ErrorException IRSounderLBL.climatology_regime(1, :winter)
+        @test_throws ErrorException IRSounderLBL.climatology_regime(1, :djf, :sealevel)
+
+        # Surface class from surface pressure: the bins are half-open, lower edge is
+        # also the table's pressure floor.
+        @test IRSounderLBL._surface_class(1013.25) == :low
+        @test IRSounderLBL._surface_class(950.0)   == :low
+        @test IRSounderLBL._surface_class(949.9)   == :mid
+        @test IRSounderLBL._surface_class(800.0)   == :mid
+        @test IRSounderLBL._surface_class(704.0)   == :high   # Antarctic plateau
+        @test IRSounderLBL._surface_class(300.0)   == :high   # below every bin
+
+        # The 24 shipped tables, when present. Until the ERA5 pull has been run this
+        # asks instead for the actionable "table missing" error rather than a
+        # MethodError from a nothing table.
+        if isnothing(find_data_file(IRSounderLBL._clim_relpath(4, :jja, :low)))
+            @test_throws ErrorException IRSounderLBL.climatology_regime(4, :jja, :low)
+        else
+            for b in 1:6, s in IRSounderLBL.CLIM_SEASONS, c in IRSounderLBL.CLIM_CLASS_NAMES
+                # An elevated class is legitimately absent where the band has no such
+                # terrain, and the lookup falls back to a coarser one; only assert on
+                # the class we actually got.
+                rr = IRSounderLBL.climatology_regime(b, s, c)
+                @test issorted(rr.pressure; rev = true)
+                @test size(rr.corr, 1) == 3 * IRSounderLBL.n_levels(rr) + 1
+                @test eigmin(Symmetric(Matrix(rr.corr))) >= 0
+                @test maximum(rr.pressure) <= rr.p_sfc_range[1] + 1e-6
+                @test 150.0 < rr.mean_T[1] < 330.0
+                @test 0.0 < rr.mean_H2O[1] < 0.05
+            end
+        end
+    end
+
+    # ── ERA5 climatology prior: full layout, reduction, regrid, extension ─
+    @testset "ERA5 climatology — layout & reduction" begin
+        nlev = 8
+        p = collect(range(1000.0, 10.0; length = nlev))
+
+        # The prior is assembled in an UNREDUCED layout that parallels `spec` — every
+        # VMR block full length — then pushed through one reduction operator. So the
+        # full layout is indexed by levels even where `spec` is indexed by parameters.
+        specF = StateVectorSpec(nlev, [H2O, O3]; include_temperature = true,
+                                include_tsfc = true, include_emissivity = true)
+        LF = IRSounderLBL._full_layout(specF)
+        @test LF.n == 3 * nlev + 2
+        @test LF.n == specF.n                       # nothing reduced ⇒ layouts coincide
+        @test LF.temp_range == 1:nlev
+        @test LF.vmr_ranges[1].second == (nlev + 1):(2 * nlev)
+        @test LF.vmr_ranges[2].second == (2 * nlev + 1):(3 * nlev)
+        @test LF.tsfc_index == 3 * nlev + 1 && LF.emis_index == 3 * nlev + 2
+        @test IRSounderLBL._reduction_operator(specF, LF) == Matrix(1.0I, specF.n, specF.n)
+
+        specR = StateVectorSpec(nlev, [H2O, ColumnScale(O3)]; include_temperature = true,
+                                include_tsfc = true, include_emissivity = false)
+        LR = IRSounderLBL._full_layout(specR)
+        @test specR.n == 2 * nlev + 2               # T + H2O profile + 1 scale + Tsfc
+        @test LR.n == 3 * nlev + 1                  # still full-length in the layout
+        @test LR.emis_index == 0
+        @test all(length(LR.vmr_ranges[i].second) == nlev for i in 1:2)
+
+        # A pure column scale: P = (BᵀB)⁻¹Bᵀ = (1/n)·1ᵀ, NOT Bᵀ.
+        specC = StateVectorSpec(nlev, [ColumnScale(O3)]; include_temperature = false,
+                                include_tsfc = false, include_emissivity = false)
+        LC = IRSounderLBL._full_layout(specC)
+        M  = IRSounderLBL._reduction_operator(specC, LC)
+        @test size(M) == (1, nlev)
+        @test M ≈ fill(1 / nlev, 1, nlev)
+
+        # The two closed forms that pin the projection, and the bug they guard.
+        # θ is a MEAN log-VMR anomaly, so independent levels average down by n and
+        # a perfectly correlated profile keeps its variance exactly.
+        σ² = 0.36
+        S_ind = σ² * Matrix(1.0I, nlev, nlev)
+        S_com = σ² * ones(nlev, nlev)
+        @test (M * S_ind * M')[1, 1] ≈ σ² / nlev
+        @test (M * S_com * M')[1, 1] ≈ σ²
+        # BᵀSB inflates by (BᵀB)² = n²; assert we are not off by n or n² in either direction.
+        B = specC.vmr_blocks[1].basis
+        @test (B' * S_ind * B)[1, 1] ≈ σ² * nlev
+        @test (B' * S_ind * B)[1, 1] / (M * S_ind * M')[1, 1] ≈ nlev^2
+        @test !isapprox((M * S_ind * M')[1, 1], σ² * nlev)
+        @test !isapprox((M * S_ind * M')[1, 1], σ² * nlev^2)
+
+        # A pure multiplicative scaling of the reference profile must project onto
+        # θ = log c exactly — the same convention pack_state/unpack_state use.
+        c = 1.37
+        @test (M * fill(log(c), nlev))[1] ≈ log(c)
+
+        # PartialColumns: a boxcar partition of unity averages within each block, so
+        # independent levels average down by that block's own width.
+        blocks = [1:3, 4:5, 6:8]
+        Bp = partial_column_basis(nlev, blocks)
+        @test vec(sum(Bp; dims = 2)) ≈ ones(nlev)          # partition of unity
+        specP = StateVectorSpec(nlev, [PartialColumns(O3, Bp)]; include_temperature = false,
+                                include_tsfc = false, include_emissivity = false)
+        LP = IRSounderLBL._full_layout(specP)
+        Mp = IRSounderLBL._reduction_operator(specP, LP)
+        @test size(Mp) == (3, nlev)
+        @test diag(Mp * S_ind * Mp') ≈ [σ² / length(b) for b in blocks]
+        @test (Mp * S_com * Mp') ≈ fill(σ², 3, 3)
+        @test Mp * fill(log(c), nlev) ≈ fill(log(c), 3)
+        # Full row rank ⇒ M S Mᵀ inherits positive-definiteness from S.
+        @test rank(Mp) == 3
+        @test isposdef(Symmetric(Mp * S_ind * Mp'))
+
+        # Regrid weights: a congruence W C Wᵀ, so it must be a proper interpolation
+        # (rows sum to one, exact on anything linear in log p) and clamp like
+        # interp_profile rather than extrapolate off the end of the climatology.
+        p_tgt = [900.0, 500.0, 50.0]
+        W = IRSounderLBL._interp_weights(p, p_tgt)
+        @test size(W) == (3, nlev)
+        @test vec(sum(W; dims = 2)) ≈ ones(3)
+        @test IRSounderLBL._interp_weights(p, p) ≈ Matrix(1.0I, nlev, nlev)
+        f_src = 2.5 .+ 0.75 .* log.(p)
+        @test W * f_src ≈ 2.5 .+ 0.75 .* log.(p_tgt)
+        Wc = IRSounderLBL._interp_weights(p, [5000.0, 0.01])       # outside both ends
+        @test Wc[1, 1] == 1.0 && Wc[2, nlev] == 1.0                 # clamped, not extrapolated
+        Cs = [exp(-abs(log(p[i]) - log(p[j])) / 2.0) for i in 1:nlev, j in 1:nlev]
+        @test eigmin(Symmetric(W * Cs * W')) > -1e-12               # congruence preserves PSD
+
+        # Conditional extension across the 1 hPa seam. The exact identity: if the
+        # empirical block equals the parametric one there, extending must reproduce
+        # C_par everywhere — no kink, no rescaling.
+        ic = collect(1:5)
+        ir = collect(6:nlev)
+        Cext = IRSounderLBL._conditional_extend(Cs[ic, ic], Cs, ic, ir)
+        @test Cext ≈ Cs rtol = 1e-12
+
+        # With a genuinely different empirical block it must still be a correlation
+        # matrix, and must carry correlation across the seam instead of decorrelating
+        # there the way an identity pad would.
+        Cemp = [exp(-abs(log(p[i]) - log(p[j])) / 6.0) for i in ic, j in ic]
+        Cx = IRSounderLBL._conditional_extend(Cemp, Cs, ic, ir)
+        @test issymmetric(Cx)
+        @test all(i -> Cx[i, i] ≈ 1.0, 1:nlev)
+        @test eigmin(Symmetric(Cx)) > -1e-12
+        @test Cx[5, 6] > 0.5                                        # identity padding would give 0 here
+        @test IRSounderLBL._conditional_extend(Cs, Cs, collect(1:nlev), Int[]) ≈ Cs
+    end
+
+    # ── ERA5 climatology prior: xa / Sa assembly ──────────────────────────
+    #
+    # Driven by a synthetic ClimatologyRegime rather than a shipped table, so the
+    # whole gate runs without the ERA5 pull. The headline checks are the two α = 1
+    # identities against build_sa, which hold by REUSE — C_par comes from build_sa
+    # itself on a mirrored full-profile spec with unit σ — not by reimplementing
+    # the kernels and hoping the copies stay in step. The two functions' DEFAULT kernels
+    # differ (:matern52 here, :exponential in build_sa), so build_sa is told which.
+    @testset "ERA5 climatology — prior assembly" begin
+
+        function mkregime(p; o3_mean = nothing, ref = nothing)
+            n = length(p); x = log.(p)
+            K = [exp(-abs(x[i] - x[j]) / 8.0) for i in 1:n, j in 1:n]
+            F3 = [1.0 0.55 -0.25; 0.55 1.0 -0.15; -0.25 -0.15 1.0]
+            Mk = kron(F3, K); c = 0.9 .* Mk[:, 1]; C = [Mk c; c' 1.0]
+            IRSounderLBL.ClimatologyRegime(4, (0.0, 30.0), :jja, :low, (950.0, Inf),
+                collect(Float64, p),
+                288.0 .- 60.0 .* (0:(n - 1)) ./ (n - 1), 1.5 .+ 0.5 .* (1:n),
+                log.(1e-2 .* exp.(-0.9 .* (0:(n - 1)))), 0.4 .+ 0.02 .* (1:n),
+                isnothing(o3_mean) ? log.(1e-7 .* exp.(0.8 .* (0:(n - 1)))) : o3_mean,
+                0.25 .+ 0.01 .* (1:n),
+                1e-2 .* exp.(-0.9 .* (0:(n - 1))), 1e-7 .* exp.(0.8 .* (0:(n - 1))),
+                290.5, 2.75, Symmetric(C), 12345, 617, 0.25, "1991..2020", "era5", "2026-09-13")
+        end
+
+        nlev = 8
+        p = collect(range(1000.0, 5.0; length = nlev))      # wholly inside the climatology
+        T = 288.0 .+ (220.0 - 288.0) .* (1000.0 .- p) ./ 995.0
+        z = (1000.0 .- p) ./ 66.0
+        prof = AtmosphericProfile(p, T, z, Dict(H2O => fill(1e-3, nlev), O3 => fill(1e-6, nlev)))
+        spec = StateVectorSpec(nlev, [H2O, O3]; include_temperature = true,
+                               include_tsfc = true, include_emissivity = true)
+        r = mkregime(p)
+
+        # Identity 1 — α=1 with parametric σ IS build_sa. Same code path, so this is
+        # bit-identical rather than merely close.
+        _, Sa1 = IRSounderLBL.climatology_prior(spec, prof, r; α = 1.0, σ_source = :parametric,
+                                                σ_T = 2.0, σ_vmr = 0.5, σ_tsfc = 3.0, σ_emis = 0.02)
+        @test Matrix(Sa1) ≈ Matrix(build_sa(spec, prof; σ_T = 2.0, σ_vmr = 0.5,
+                                            σ_tsfc = 3.0, σ_emis = 0.02,
+                                            kernel = :matern52)) rtol = 1e-12
+
+        # Identity 2 — α=1 with climatology σ IS build_sa's per-level vector-σ path.
+        xa2, Sa2 = IRSounderLBL.climatology_prior(spec, prof, r; α = 1.0,
+                                                  σ_source = :climatology, σ_emis = 0.02)
+        @test Matrix(Sa2) ≈ Matrix(build_sa(spec, prof; σ_T = r.sd_T,
+                                            σ_vmr = Dict(H2O => r.sd_lnH2O, O3 => r.sd_lnO3),
+                                            σ_tsfc = r.sd_Tskin, σ_emis = 0.02,
+                                            kernel = :matern52)) rtol = 1e-12
+
+        # Height-dependent σ is the practical win: climatology σ_T varies with level
+        # where build_sa's scalar cannot.
+        @test !all(≈(first(sqrt.(diag(Matrix(Sa2))[spec.temp_range]))),
+                   sqrt.(diag(Matrix(Sa2))[spec.temp_range]))
+
+        # Positive-definiteness by construction: λ_min(C) ≥ α·λ_min(C_par). Unit σ
+        # makes Sa the correlation itself, so the bound is directly checkable.
+        unit = (σ_T = 1.0, σ_vmr = 1.0, σ_tsfc = 1.0, σ_emis = 1.0, σ_source = :parametric)
+        _, Cc = IRSounderLBL.climatology_prior(spec, prof, r; α = 0.25, unit...)
+        _, Cp = IRSounderLBL.climatology_prior(spec, prof, r; α = 1.0, unit...)
+        @test isposdef(Cc) && isposdef(Symmetric(Matrix(inv(Cc))))
+        @test eigmin(Cc) >= 0.25 * eigmin(Cp) - 1e-12
+        @test all(i -> isapprox(Cc[i, i], 1.0), 1:spec.n)
+
+        # The T–H₂O cross-block, which build_sa hard-zeros. This is the scientific point.
+        _, Sx = IRSounderLBL.climatology_prior(spec, prof, r; α = 0.25)
+        iT, iQ = spec.temp_range[1], spec.vmr_ranges[1].second[1]
+        @test abs(Sx[iT, iQ]) > 0
+        @test build_sa(spec, prof)[iT, iQ] == 0.0
+        @test isposdef(Sx) && isposdef(Symmetric(Matrix(inv(Sx))))
+
+        # xa: climatology mean where covered, log-VMR for the state, ε parametric.
+        @test xa2[spec.temp_range] ≈ r.mean_T
+        @test xa2[spec.vmr_ranges[1].second] ≈ r.mean_lnH2O
+        @test xa2[spec.tsfc_index] ≈ r.mean_Tskin
+        @test xa2[spec.emis_index] ≈ 0.98
+
+        @test_throws ErrorException IRSounderLBL.climatology_prior(spec, prof, r; α = 0.0)
+
+        # The default α is a measured choice (held-out ERA5 years), so pin it — and check
+        # that so little shrinkage still leaves an Sa that inverts accurately.
+        _, Sd = IRSounderLBL.climatology_prior(spec, prof, r)
+        @test Matrix(Sd) == Matrix(IRSounderLBL.climatology_prior(spec, prof, r; α = 0.02)[2])
+        @test isposdef(Symmetric(Matrix(Sd)))
+        @test maximum(abs, inv(Matrix(Sd)) * Matrix(Sd) - I) < 1e-5
+        @test_throws ErrorException IRSounderLBL.climatology_prior(spec, prof, r; α = 1.5)
+        @test_throws ErrorException IRSounderLBL.climatology_prior(spec, prof, r; σ_source = :bogus)
+
+        # ── Reduced blocks ────────────────────────────────────────────────
+        # A reduced θ is an ANOMALY about base_prof, not absolute log-VMR, so a
+        # climatology that is a pure 1.37× scaling of the reference must project to
+        # exactly log(1.37). Getting this wrong puts the prior near log(1.37e-6) ≈ −13.5.
+        cs = 1.37
+        rC = mkregime(p; o3_mean = log.(cs .* prof.vmr[O3]))
+        specC = StateVectorSpec(nlev, [H2O, ColumnScale(O3)]; include_temperature = true,
+                                include_tsfc = true, include_emissivity = false)
+        xaC, SaC = IRSounderLBL.climatology_prior(specC, prof, rC; α = 0.25)
+        iO = specC.vmr_ranges[2].second[1]
+        @test xaC[iO] ≈ log(cs)
+        @test abs(xaC[iO] - log(cs * 1e-6)) > 10           # the failure mode, far away
+
+        # It deliberately DIFFERS from build_sa here: build_sa gives a reduced block a
+        # bare diagonal σ_col², an independent knob rather than the projection of its
+        # own profile prior. A correlated reduced block is a reason this prior exists.
+        Sb = build_sa(specC, prof; σ_col = 0.2)
+        @test !isapprox(SaC[iO, iO], Sb[iO, iO])
+        @test abs(SaC[iO, specC.temp_range[1]]) > 0
+        @test Sb[iO, specC.temp_range[1]] == 0.0
+        @test isposdef(SaC) && isposdef(Symmetric(Matrix(inv(SaC))))
+
+        # ── Above the 1 hPa ceiling ───────────────────────────────────────
+        # Log-spaced, as a real retrieval grid is: the seam levels are then physically
+        # adjacent, which is the case _conditional_extend exists for. (A linear-in-p
+        # grid puts them scale heights apart and tests nothing.)
+        pm = exp.(range(log(1000.0), log(0.05); length = 12))
+        Tm = 288.0 .+ (220.0 - 288.0) .* (1000.0 .- pm) ./ 999.95
+        profm = AtmosphericProfile(pm, Tm, (1000.0 .- pm) ./ 66.0,
+                                   Dict(H2O => fill(1e-3, 12), O3 => fill(1e-6, 12)))
+        rm2 = mkregime(exp.(range(log(1000.0), log(1.0); length = 10)))
+        specm = StateVectorSpec(12, [H2O, O3]; include_temperature = true,
+                                include_tsfc = true, include_emissivity = true)
+        Lm = IRSounderLBL._full_layout(specm)
+        ic, ir, cov = IRSounderLBL._clim_coverage(specm, Lm, pm, rm2)
+        @test count(cov) == 8 && length(ir) == 3 * 4 + 1   # 4 levels × 3 fields, plus ε
+        @test issorted(ic)
+
+        xam, Sam = IRSounderLBL.climatology_prior(specm, profm, rm2; α = 0.25, σ_T = 2.0)
+        @test isposdef(Sam) && isposdef(Symmetric(Matrix(inv(Sam))))
+        # Above the ceiling, mean and σ come by single-edge regression from the last
+        # covered level, ρ from the parametric correlation (specm is full-profile, so
+        # build_sa at unit σ IS the internal C_par):
+        #   x[k] = base[k] + ρ·(x[e] − base[e]),   σ[k]² = ρ²·σ[e]² + (1−ρ²)·σ_par²
+        # Before this rule the uncovered levels kept base_prof and σ_par verbatim, which
+        # put a 10 K step at 1 hPa and an 11 K/km superadiabatic layer under 950 hPa.
+        Cpm = Matrix(build_sa(specm, profm; σ_T = 1.0, σ_vmr = 1.0, σ_tsfc = 1.0, σ_emis = 1.0,
+                              kernel = :matern52))
+        σm, Txm, trm, em = sqrt.(diag(Matrix(Sam))), xam[specm.temp_range], Lm.temp_range, findlast(cov)
+        ρm = [Cpm[trm[k], trm[em]] for k in (em + 1):12]
+        @test all(0 .< ρm .< 1) && issorted(ρm; rev = true)          # decays away from the seam
+        for (j, k) in enumerate((em + 1):12)
+            @test Txm[k] ≈ Tm[k] + ρm[j] * (Txm[em] - Tm[em])
+            @test σm[trm[k]] ≈ sqrt(ρm[j]^2 * σm[trm[em]]^2 + (1 - ρm[j]^2) * 2.0^2)
+        end
+        @test abs(Txm[em] - Tm[em]) > 1                               # a real anomaly to carry
+        @test abs(σm[trm[em + 1]] - σm[trm[em]]) < abs(2.0 - σm[trm[em]])  # σ continuous at the seam
+
+        # ── The class pressure floor ──────────────────────────────────────
+        # An elevated regime starts at its class floor, so on a sea-level grid the
+        # bottom levels have no climatology and fall to the parametric prior — the
+        # same mechanism as the 1 hPa ceiling, at the other end.
+        pe = exp.(range(log(1000.0), log(1.0); length = 14))
+        Te = 288.0 .+ (220.0 - 288.0) .* (1000.0 .- pe) ./ 999.0
+        profe = AtmosphericProfile(pe, Te, (1000.0 .- pe) ./ 66.0,
+                                   Dict(H2O => fill(1e-3, 14), O3 => fill(1e-6, 14)))
+        rmid = mkregime(exp.(range(log(800.0), log(1.0); length = 10)))  # :mid, floor 800
+        spece = StateVectorSpec(14, [H2O, O3]; include_temperature = true,
+                                include_tsfc = true, include_emissivity = false)
+        Le = IRSounderLBL._full_layout(spece)
+        _, _, cove = IRSounderLBL._clim_coverage(spece, Le, pe, rmid)
+        @test !all(cove)                                   # bottom levels excluded
+        @test all(pe[cove] .<= 800.0 + 1e-9)               # nothing below the floor
+        @test all(pe[.!cove] .> 800.0) || any(pe[.!cove] .< 1.0)
+        xae, Sae = IRSounderLBL.climatology_prior(spece, profe, rmid; α = 0.25, σ_T = 2.0)
+        @test isposdef(Sae) && isposdef(Symmetric(Matrix(inv(Sae))))
+        # Below the floor: the same single-edge rule from the first covered level, so the
+        # BASE profile's lapse rate is kept while its level moves onto the climatology.
+        Cpe = Matrix(build_sa(spece, profe; σ_T = 1.0, σ_vmr = 1.0, σ_tsfc = 1.0,
+                              kernel = :matern52))
+        σe, Txe, tre, ee = sqrt.(diag(Matrix(Sae))), xae[spece.temp_range], Le.temp_range, findfirst(cove)
+        @test ee > 1
+        for k in 1:(ee - 1)
+            ρ = Cpe[tre[k], tre[ee]]
+            @test 0 < ρ < 1
+            @test Txe[k] ≈ Te[k] + ρ * (Txe[ee] - Te[ee])
+            @test σe[tre[k]] ≈ sqrt(ρ^2 * σe[tre[ee]]^2 + (1 - ρ^2) * 2.0^2)
+            # the layer from k to the edge keeps (almost) the base lapse, not a cliff
+            @test abs((Txe[k] - Txe[ee]) - (Te[k] - Te[ee])) <= (1 - ρ) * abs(Txe[ee] - Te[ee]) + 1e-9
+        end
+        # H2O follows the same rule in log space.
+        rHe = Le.vmr_ranges[1].second
+        lnb = log.(fill(1e-3, 14)); lnx = xae[spece.vmr_ranges[1].second]
+        @test lnx[1] ≈ lnb[1] + Cpe[rHe[1], rHe[ee]] * (lnx[ee] - lnb[ee])
+
+        # The seam stays correlated instead of being decorrelated by an identity pad.
+        k = findlast(cov)
+        _, Cm = IRSounderLBL.climatology_prior(specm, profm, rm2; α = 0.25, unit...)
+        @test Cm[Lm.temp_range[k], Lm.temp_range[k + 1]] > 0.5
     end
 
     @testset "Optimal estimation — synthetic closed-loop retrieval" begin

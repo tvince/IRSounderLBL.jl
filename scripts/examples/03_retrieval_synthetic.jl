@@ -85,7 +85,7 @@ spec = StateVectorSpec(nlev, GasSpecies[];
 
 # The prior: our best guess before seeing the spectrum, and how confident we are.
 # `build_sa` correlates levels in log-pressure, so the retrieval is not free to
-# put a spike on one level — a physically smooth profile is assumed.
+# put a spike on one level — neighbouring levels are assumed to move together.
 xa = pack_state(spec, prior; T_sfc = prior.temperature[1])
 Sa = build_sa(spec, prior; σ_T = 3.0, L_T = 1.0, σ_tsfc = 3.0)
 
@@ -137,6 +137,6 @@ end
 
 println("\nThe posterior error is smallest in the mid-troposphere, where example 2's")
 println("weighting functions were densest, and grows with height as the channels")
-println("thin out. Note also that ~9 degrees of freedom are spread across 50")
+println("thin out. Note also that ~10 degrees of freedom are spread across 50")
 println("levels: the retrieval returns a smooth profile, not 50 independent")
 println("temperatures. A retrieval can only sharpen what the measurement resolves.")

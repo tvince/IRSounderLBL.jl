@@ -28,6 +28,11 @@ data/**
 !data/mt_ckd_h2o/mt_ckd43_h2o_coeffs.csv
 !data/mt_ckd_co2/mt_ckd_co2_coeffs.csv
 
+# ... and the ERA5-derived climatology prior tables (up to 72 regimes, ~2.3 MB).
+# Unlike the HITRAN CIA data these SHIP rather than download: the Copernicus licence
+# explicitly permits redistributing derived products. See data/climatology/SOURCE.md.
+!data/climatology/era5_clim_*.csv
+
 # Stray history files
 .Rhistory
 

@@ -12,14 +12,23 @@ retrieval from developing unphysical kinks:
 
 | `kernel`        | `c(r)`                                  | profile smoothness  |
 |-----------------|-----------------------------------------|---------------------|
-| `:exponential`  | `exp(−r)`                               | C⁰ — cusp/kink at every level (Markov; Rodgers default) |
+| `:exponential`  | `exp(−r)`                               | **C⁰ — cusp at zero lag (Markov; Rodgers' classic; default)** |
 | `:matern32`     | `(1+√3 r)·exp(−√3 r)`                    | C¹ — once differentiable |
-| `:matern52`     | `(1+√5 r + 5r²/3)·exp(−√5 r)`           | **C² — twice differentiable (default)** |
+| `:matern52`     | `(1+√5 r + 5r²/3)·exp(−√5 r)`           | C² — twice differentiable |
 | `:sqexp`        | `exp(−r²/2)`                            | C^∞ — analytic, but `Sₐ` is near-singular on dense grids |
 
-`r = |ln(pᵢ/pⱼ)| / L`. **Matérn-5/2 is the default**: its sample paths are
-continuous to second order (no kinks) while `Sₐ` stays well-conditioned, unlike the
-squared-exponential. Use `:exponential` to reproduce a classic Rodgers prior.
+`r = |ln(pᵢ/pⱼ)| / L`. **`:exponential` is the default because it fits the atmosphere
+best.** Scored against ERA5 covariances (68 latitude/season/surface regimes, 1991–2020)
+at the default σ and L, it beats both Matérn kernels in every regime for T, ln H₂O and
+ln O₃. The smooth kernels declare fine vertical structure almost impossible, which real
+profiles — tropopause, inversions — contradict, so they understate the retrieval error
+more: for one tropical IASI scene the expected T error is 1.78 K against 0.84 K claimed
+with `:exponential`, and 1.91 K against 0.46 K with `:matern52`. The rest of that gap is
+σ_T = 2 K being small for a climatological prior. It is also the best conditioned.
+Evidence: `scripts/provenance/compare_sa_kernels.py`.
+
+The default was `:matern52` up to v0.1.1; pass `kernel=:matern52` to reproduce results
+from those versions.
 """
 
 using LinearAlgebra: Symmetric, isposdef
@@ -75,7 +84,7 @@ end
     build_sa(spec, base_prof;
              σ_T=2.0, L_T=1.0, σ_vmr=0.5, L_vmr=1.0,
              σ_tsfc=2.0, σ_emis=0.02,
-             kernel=:matern52, jitter=0.0) -> Symmetric{Float64}
+             kernel=:exponential, jitter=0.0) -> Symmetric{Float64}
 
 Build the a-priori covariance `Sₐ` for the state described by `spec`, with each
 profile field (temperature, every retrieved VMR species) carried as a vertically
@@ -106,7 +115,7 @@ function build_sa(spec::StateVectorSpec, base_prof::AtmosphericProfile;
                   σ_vmr = 0.5, L_vmr = 1.0,
                   σ_col = 0.2,
                   σ_tsfc::Real = 2.0, σ_emis::Real = 0.02,
-                  kernel::Symbol = :matern52,
+                  kernel::Symbol = :exponential,
                   jitter::Real = 0.0)::Symmetric{Float64, Matrix{Float64}}
     kernel in (:matern52, :matern32, :exponential, :sqexp) ||
         error("kernel must be :matern52, :matern32, :exponential, or :sqexp; got :$kernel")

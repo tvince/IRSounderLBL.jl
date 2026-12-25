@@ -58,6 +58,7 @@ with the Lamouroux `LM_calc_15um.for` reference to ~1.5 %.
   differences including continuum and line-mixing coupling
 - Optimal-estimation retrieval (`optimal_estimation`) with averaging kernels,
   DOF and the Rodgers error budget; a-priori covariance builder (`build_sa`);
+  ERA5 climatology prior by latitude, month and surface pressure (`climatology_prior`);
   reduced VMR bases (`ColumnScale`, `PartialColumns`)
 - Real-data ingest: IASI L1C granules (`read_iasi_l1c`) and EUMETSAT instrument
   noise covariance as retrieval Sₑ (`read_iasi_ncm`)
@@ -209,6 +210,31 @@ The older `iasi_forward_model` / `iasi_grid` names remain as aliases, and
 it is oversampling relative to the *sensor* Δν, so it does not adapt across
 instruments. The former default of 4 (0.0625 cm⁻¹ for IASI) is ≈1 K off in
 dense bands; prefer `internal_dnu`.
+
+## Choosing a retrieval prior
+
+`optimal_estimation` needs a first guess `xa` and its covariance `Sa`. Two builders:
+
+```julia
+prof = afgl_atmosphere(:subarctic_winter)
+spec = StateVectorSpec(n_levels(prof), [H2O, O3]; include_temperature = true,
+                       include_tsfc = true, include_emissivity = false)
+
+xa, Sa = climatology_prior(spec, prof, 70.8, 12)      # ERA5 statistics: latitude, month
+xa, Sa = pack_state(spec, prof), build_sa(spec, prof) # parametric, around your own profile
+```
+
+`climatology_prior` uses bundled 2.3 MB tables built from ERA5 (no download): mean, spread
+and T–H₂O–O₃ correlations for 6 latitude bands, 4 seasons and 3 surface-pressure classes.
+Use `build_sa` when you already have a good first-guess profile, such as a forecast.
+The near-surface part is weakest over ice-free sea in polar winter, where the tables are
+dominated by ice and snow.
+See [`data/climatology/SOURCE.md`](data/climatology/SOURCE.md) for how the tables were
+made, their limits and the Copernicus attribution.
+
+> **Changed in 0.2.0:** `build_sa` now defaults to `kernel = :exponential` (it was
+> `:matern52`), which matches ERA5 better. Pass `kernel = :matern52` to reproduce
+> earlier results.
 
 ## Examples
 

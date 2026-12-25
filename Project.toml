@@ -1,6 +1,6 @@
 name = "IRSounderLBL"
 uuid = "382fb126-c9cc-40b0-a4a6-0504c6dc0b4b"
-version = "0.1.1"
+version = "0.2.0"
 authors = ["Tony Vincent"]
 
 [deps]
